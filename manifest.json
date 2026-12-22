@@ -275,7 +275,8 @@
       "directInvoke": "match | book | choose | customer-cancel | get-request | sweep-offers | config-get | config-put | config-seed | staff-set-capability (IAM only; no route)",
       "purpose": "Mobile-mechanic phase 1: mechanic settings (book-directly vs confirm, open hours, Taking jobs, location only while on + consented, claimed capabilities), plan pricing from versioned config, matching engine v1 (capability-first hard filters, on-time check incl. next job, preferred mechanic, fixed explainable ranking). QUALIFIER-BASED tables. Unit tests: node --test functions/CarsidoMechanicEngine/test.mjs",
       "eventbridge": "CarsidoMechanicOfferSweep-Dev rate(1 minute) -> :Dev {action:sweep-offers}. lib/create-mechanic-offer-sweep.sh <env>",
-      "booking": "Instant mechanic = job now; confirm = offer expiring after engine.confirmTimeoutMinutes, then next mechanic (max engine.maxOfferRounds). Every booking is ONE TransactWrite (profile bookingSeq + job put + request flip) so a slot can't be double-booked; accept re-runs the on-time check. Mechanic cancel = strike + automatic customer re-dispatch. Notifications are a log stub (notify())."
+      "booking": "Instant mechanic = job now; confirm = offer expiring after engine.confirmTimeoutMinutes, then next mechanic (max engine.maxOfferRounds). Every booking is ONE TransactWrite (profile bookingSeq + job put + request flip) so a slot can't be double-booked; accept re-runs the on-time check. Mechanic cancel = strike + automatic customer re-dispatch. Notifications are a log stub (notify()).",
+      "push": "Expo push service (user's choice Dec 21 2026): /MechanicSettings register-device/unregister-device store Expo tokens on the profile (max 5). dispatch notify() queues mechanic pushes; flush() sends them AFTER the action is saved, 3s budget, never fails a booking. Lock-screen text = service + time only (no address/name). DeviceNotRegistered tokens auto-removed."
     }
   ]
 }

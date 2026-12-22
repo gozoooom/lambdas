@@ -271,3 +271,36 @@ test("dispatch step: instant books, confirm offers, preferred-unavailable asks t
   assert.equal(nextStep(5, instant, "ask", 5).reason, "max_offer_rounds");
   assert.equal(nextStep(0, match(req(), [], config, NOW), "ask", 5).reason, "no_mechanic_on_time");
 });
+
+// ── push ─────────────────────────────────────────────────────────────────
+import { pushText, makePush } from "./push.mjs";
+
+test("push text: service + local time only, never the address", () => {
+  const m = pushText("job_offer", { label: "Oil change", arrivalAt: "2027-01-12T18:00:00Z", requestId: "r1",
+    addressLabel: "123 Secret St" }, "America/Los_Angeles");
+  assert.equal(m.title, "New job request");
+  assert.match(m.body, /Oil change · arrive Tue 10:00 AM/);
+  assert.ok(!JSON.stringify(m).includes("Secret"));
+  assert.deepEqual(m.data, { type: "offer", requestId: "r1" });
+});
+
+test("push: sends to every device, removes DeviceNotRegistered tokens, never throws", async () => {
+  const sent = [], updates = [];
+  class GetCommand { constructor(input) { this.input = input; } }
+  class UpdateCommand { constructor(input) { this.input = input; } }
+  const ddb = { send: async (cmd) => {
+    if (cmd instanceof GetCommand) return { Item: { timeZone: "America/Los_Angeles",
+      devices: { "ExponentPushToken[a]": {}, "ExponentPushToken[b]": {} } } };
+    updates.push(cmd.input); return {};
+  } };
+  const fetchImpl = async (_u, init) => { sent.push(JSON.parse(init.body));
+    return { status: 200, json: async () => ({ data: [{ status: "ok" }, { status: "error", details: { error: "DeviceNotRegistered" } }] }) }; };
+  const push = makePush({ ddb, T: { profile: "P" }, GetCommand, UpdateCommand, fetchImpl });
+  const r = await push("m1", "job_booked", { label: "Brakes", arrivalAt: "2027-01-12T18:00:00Z", jobId: "j" });
+  assert.deepEqual(r, { sent: 1, of: 2, removed: 1 });
+  assert.equal(sent[0].length, 2);
+  assert.match(updates[0].UpdateExpression, /REMOVE devices\.#d0/);
+  assert.equal(updates[0].ExpressionAttributeNames["#d0"], "ExponentPushToken[b]");
+  const broken = makePush({ ddb, T: { profile: "P" }, GetCommand, UpdateCommand, fetchImpl: async () => { throw new Error("network down"); } });
+  assert.equal((await broken("m1", "job_booked", { label: "x" })).sent, 0);
+});

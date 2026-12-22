@@ -47,6 +47,7 @@ import { match } from "./engine.mjs";
 import { isValidTimeZone } from "./tz.mjs";
 import { DEFAULT_CONFIG, CONFIG_KEYS } from "./defaults.mjs";
 import { makeDispatch } from "./dispatch.mjs";
+import { makePush } from "./push.mjs";
 import { validateBookingRequest } from "./jobs.mjs";
 
 const REGION = process.env.AWS_REGION || "us-west-2";
@@ -302,6 +303,29 @@ async function settings(event, context, T, now) {
     return reply(200, { profile: profileView(p) });
   }
 
+  if (action === "register-device") {
+    // Expo push token for this phone. Keyed by token so re-registering is a no-op;
+    // at most 5 devices, oldest dropped, so a mechanic who reinstalls a lot does not
+    // collect dead tokens forever.
+    const token = str(body.expoPushToken, 200);
+    if (!token || !/^Expo(nent)?PushToken\[[^\]]+\]$/.test(token)) return reply(400, { error: "expoPushToken: ExponentPushToken[...]" });
+    const p0 = await getProfile(T, caller.userId);
+    const devices = { ...(p0?.devices || {}) };
+    devices[token] = { platform: str(body.platform, 10) || null, name: str(body.deviceName, 60) || null, at: new Date(now).toISOString() };
+    const keep = Object.entries(devices).sort((a, b) => (a[1].at < b[1].at ? 1 : -1)).slice(0, 5);
+    const p = await upsertProfile(T, caller, masterMechanicId, { devices: Object.fromEntries(keep) }, now);
+    return reply(200, { devices: Object.keys(p.devices || {}).length });
+  }
+
+  if (action === "unregister-device") {
+    const token = str(body.expoPushToken, 200);
+    const p0 = await getProfile(T, caller.userId);
+    const devices = { ...(p0?.devices || {}) };
+    if (token) delete devices[token];
+    await upsertProfile(T, caller, masterMechanicId, { devices }, now);
+    return reply(200, { devices: Object.keys(devices).length });
+  }
+
   if (action === "choose-plan") {
     const plans = await loadConfig(ddb, T.config, "plans");
     const tier = str(body.tier, 20);
@@ -314,7 +338,7 @@ async function settings(event, context, T, now) {
     return reply(200, { profile: profileView(p), plan: await planFor(T, p, now) });
   }
 
-  return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan"] });
+  return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan", "register-device", "unregister-device"] });
 }
 
 // ── direct invoke ───────────────────────────────────────────────────────────
@@ -384,7 +408,15 @@ function dispatcherFor(T) {
     loadAll: (keys) => loadAll(ddb, T.config, keys),
     matchFor: (request, now, profile) => runMatch(T, request, now, profile || null),
     getProfile: (id) => getProfile(T, id),
+    push: makePush({ ddb, T, GetCommand, UpdateCommand }),
   });
+}
+
+/** Run a dispatcher action, then send its queued pushes before the Lambda returns. */
+async function withFlush(d, fn) {
+  const r = await fn(d);
+  await d.flush();
+  return r;
 }
 
 // ── HTTP: /MechanicJobs (Cognito) ───────────────────────────────────────────
@@ -410,10 +442,10 @@ async function mechanicJobs(event, context, T, now) {
   const id = str(body.requestId || body.jobId, 80);
   if (!id) return reply(400, { error: "requestId or jobId required" });
   let r;
-  if (action === "accept-offer") r = await d.accept(id, caller.userId, now);
-  else if (action === "decline-offer") r = await d.decline(id, caller.userId, str(body.reason, 200), now);
-  else if (action === "job-status") r = await d.setJobStatus(id, caller.userId, str(body.status, 20), now);
-  else if (action === "cancel-job") r = await d.mechanicCancel(id, caller.userId, str(body.reason, 300), now);
+  if (action === "accept-offer") r = await withFlush(d, (x) => x.accept(id, caller.userId, now));
+  else if (action === "decline-offer") r = await withFlush(d, (x) => x.decline(id, caller.userId, str(body.reason, 200), now));
+  else if (action === "job-status") r = await withFlush(d, (x) => x.setJobStatus(id, caller.userId, str(body.status, 20), now));
+  else if (action === "cancel-job") r = await withFlush(d, (x) => x.mechanicCancel(id, caller.userId, str(body.reason, 300), now));
   else return reply(400, { error: "unknown_action", actions: ["accept-offer", "decline-offer", "job-status", "cancel-job"] });
   const { http = 200, ...rest } = r;
   if (rest.job) { const { customerUserId, ...job } = rest.job; rest.job = job; } // mechanic never gets the customer id
@@ -430,16 +462,16 @@ async function direct(event, T, now) {
       const cfg = await loadAll(ddb, T.config, ["engine", "services"]);
       const { request, errors } = validateBookingRequest(event.request, { engine: cfg.engine.value, services: cfg.services.value }, now);
       if (errors.length) return { error: "invalid_request", errors };
-      return dispatcherFor(T).book(customerUserId, request, now);
+      return withFlush(dispatcherFor(T), (d) => d.book(customerUserId, request, now));
     }
     case "choose":
-      return dispatcherFor(T).choose(str(event.requestId, 80), str(event.customerUserId, 80), event.choice, now);
+      return withFlush(dispatcherFor(T), (d) => d.choose(str(event.requestId, 80), str(event.customerUserId, 80), event.choice, now));
     case "customer-cancel":
-      return dispatcherFor(T).customerCancel(str(event.requestId, 80), str(event.customerUserId, 80), now);
+      return withFlush(dispatcherFor(T), (d) => d.customerCancel(str(event.requestId, 80), str(event.customerUserId, 80), now));
     case "get-request":
       return (await dispatcherFor(T).getRequest(str(event.requestId, 80))) || { error: "not_found" };
     case "sweep-offers":
-      return dispatcherFor(T).sweep(now);
+      return withFlush(dispatcherFor(T), (d) => d.sweep(now));
     case "config-get":
       return event.version != null
         ? (await getConfigVersion(ddb, T.config, event.key, event.version)) || { error: "not_found" }

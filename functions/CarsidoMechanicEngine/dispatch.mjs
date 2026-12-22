@@ -19,8 +19,10 @@
  * Accept re-runs the full engine for that one mechanic and refuses if they would now
  * be late, then re-dispatches the customer.
  *
- * Notifications are a stub (`notify`): a structured log line + the request timeline.
- * Push/SMS delivery plugs in there.
+ * Notifications: `notify` writes the request timeline + a log line, and queues a
+ * push for MECHANIC targets (Expo, push.mjs). Pushes are sent by `flush()` AFTER
+ * the booking is saved, so a slow push service can never hold up or undo a booking.
+ * Customer-side delivery arrives with the Carsido app booking (phase 5).
  */
 import { randomUUID } from "node:crypto";
 import { GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
@@ -28,12 +30,24 @@ import { canTransition, nextStep, REQUEST_FINAL, JOB_TRANSITIONS } from "./jobs.
 
 const iso = (t) => new Date(t).toISOString();
 
-export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile }) {
+export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push }) {
   const event = (kind, now, extra = {}) => ({ kind, at: iso(now), ...extra });
+  const outbox = [];
 
   function notify(kind, to, payload, now) {
     console.log(JSON.stringify({ notify: kind, to, ...payload, at: iso(now) }));
+    if (to.mechanicUserId && push) outbox.push({ mechanicUserId: to.mechanicUserId, kind, payload });
     return event(`notify:${kind}`, now, { to });
+  }
+
+  /** Send queued pushes. Called by the handler once the action has been saved. */
+  async function flush() {
+    if (!outbox.length) return [];
+    const items = outbox.splice(0);
+    const { services } = await loadAll(["services"]);
+    return Promise.allSettled(items.map((it) => push(it.mechanicUserId, it.kind, {
+      ...it.payload, label: services.value[it.payload.serviceType]?.label || "Service",
+    })));
   }
 
   async function getRequest(requestId) {
@@ -126,7 +140,7 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile }) {
       throw e;
     }
     const tl = [
-      notify("job_booked", { mechanicUserId }, { jobId: job.jobId, arrivalAt: job.startAt }, now),
+      notify("job_booked", { mechanicUserId }, { jobId: job.jobId, arrivalAt: job.startAt, serviceType: job.serviceType }, now),
       notify("job_booked", { customerUserId: row.customerUserId }, { jobId: job.jobId, arrivalAt: job.startAt }, now),
     ];
     await saveRequest(row, { updatedAt: iso(now) }, [], undefined, {}, tl).catch(() => {});
@@ -161,7 +175,7 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile }) {
         const expiresAt = iso(now + (engine.value.confirmTimeoutMinutes ?? 30) * 60000);
         const tl = [
           event("offered", now, { mechanicUserId: m.mechanicUserId, expiresAt, round: tried.length }),
-          notify("job_offer", { mechanicUserId: m.mechanicUserId }, { requestId: row.requestId, arrivalAt: m.arrivalAt, expiresAt }, now),
+          notify("job_offer", { mechanicUserId: m.mechanicUserId }, { requestId: row.requestId, arrivalAt: m.arrivalAt, expiresAt, serviceType: row.request.serviceType }, now),
         ];
         await saveRequest(row, {
           status: "offered", offeredTo: m.mechanicUserId, offerExpiresAt: expiresAt, openOffer: "1",
@@ -221,7 +235,7 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile }) {
         ExpressionAttributeValues: { ":c": "cancelled", ":who": "customer", ":now": iso(now), ":b": "booked", ":e": "en_route", ":a": "arrived",
           ":tl": [event("cancelled", now, { by: "customer" })] },
       }));
-      if (job) notify("job_cancelled", { mechanicUserId: job.mechanicUserId }, { jobId: row.jobId, by: "customer" }, now);
+      if (job) notify("job_cancelled", { mechanicUserId: job.mechanicUserId }, { jobId: row.jobId, by: "customer", arrivalAt: job.startAt, serviceType: job.serviceType }, now);
     }
     await saveRequest(row, { status: "cancelled", cancelledBy: "customer", updatedAt: iso(now) },
       ["openOffer", "offeredTo", "offerExpiresAt"], undefined, {}, [event("cancelled", now, { by: "customer" })]);
@@ -363,7 +377,7 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile }) {
     return { http: 200, jobId, status: "cancelled", strikeRecorded: true, customerRedispatch: next?.status ?? null };
   }
 
-  return { book, choose, customerCancel, accept, decline, sweep, myOffersAndJobs, setJobStatus, mechanicCancel, getRequest, REQUEST_FINAL };
+  return { book, choose, customerCancel, accept, decline, sweep, myOffersAndJobs, setJobStatus, mechanicCancel, getRequest, flush, REQUEST_FINAL };
 }
 
 // The error lists what IS allowed (cancel has its own action).

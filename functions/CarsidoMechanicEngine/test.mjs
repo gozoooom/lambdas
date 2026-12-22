@@ -228,3 +228,46 @@ test("a bad price, unknown rank key or missing 'up to' is refused, not published
   assert.equal(validateConfig("engine", e).length, 1);
   assert.deepEqual(validateConfig("nope", {}), ['unknown config key "nope"']);
 });
+
+// ── booking rules ─────────────────────────────────────────────────────────
+import { canTransition, validateBookingRequest, nextStep } from "./jobs.mjs";
+
+test("job status only moves forward; no cancel once work has started", () => {
+  assert.ok(canTransition("booked", "en_route"));
+  assert.ok(canTransition("arrived", "cancelled"));
+  assert.ok(!canTransition("in_progress", "cancelled"));
+  assert.ok(!canTransition("completed", "booked"));
+  assert.ok(!canTransition("booked", "completed"));
+});
+
+test("booking request: window limits come from config", () => {
+  const cfg = { engine: DEFAULT_CONFIG.engine, services: DEFAULT_CONFIG.services };
+  const ok = validateBookingRequest(req(), cfg, NOW);
+  assert.deepEqual(ok.errors, []);
+  const bad = validateBookingRequest(req({ serviceType: "teleport", windowEnd: iso(at("10:10")) }), cfg, NOW);
+  assert.equal(bad.errors.length, 2, bad.errors.join("; "));
+  const longCfg = { ...cfg, engine: { ...cfg.engine, minWindowMinutes: 5 } };
+  assert.deepEqual(validateBookingRequest(req({ windowEnd: iso(at("10:10")) }), longCfg, NOW).errors, []);
+  const past = validateBookingRequest(req({ windowStart: iso(at("05:00")), windowEnd: iso(at("06:00")) }), cfg, NOW);
+  assert.ok(past.errors.includes("window is in the past"));
+});
+
+test("already-tried mechanics are skipped on the next dispatch round", () => {
+  const r = match(req({ excludeMechanicIds: ["a"] }), [mech("a"), mech("b")], config, NOW);
+  assert.deepEqual(r.matches.map((m) => m.mechanicUserId), ["b"]);
+  assert.equal(r.rejected[0].reason, "already_tried");
+});
+
+test("dispatch step: instant books, confirm offers, preferred-unavailable asks the customer", () => {
+  const instant = match(req(), [mech("a")], config, NOW);
+  assert.equal(nextStep(0, instant, "ask", 5).kind, "book");
+  const confirm = match(req(), [mech("a", { profile: { bookingMode: "confirm" } })], config, NOW);
+  assert.equal(nextStep(0, confirm, "ask", 5).kind, "offer");
+  const prefMiss = match(req({ preferredMechanicUserId: "zzz" }), [mech("a")], config, NOW);
+  assert.equal(nextStep(0, prefMiss, "ask", 5).kind, "needs_choice");
+  assert.equal(nextStep(0, prefMiss, "wait", 5).kind, "waiting_for_preferred");
+  assert.equal(nextStep(0, prefMiss, "someone_now", 5).kind, "book");
+  assert.equal(nextStep(1, prefMiss, "ask", 5).kind, "book"); // only asked on the first round
+  assert.equal(nextStep(5, instant, "ask", 5).reason, "max_offer_rounds");
+  assert.equal(nextStep(0, match(req(), [], config, NOW), "ask", 5).reason, "no_mechanic_on_time");
+});

@@ -13,6 +13,11 @@
 #   CarsidoMechanicProfile_{env}  mechanicUserId (HASH, Cognito sub) · GSI MasterMechanicIndex
 #   CarsidoMechanicJob_{env}      jobId (HASH) · GSI MechanicStartIndex (mechanicUserId, startAt).
 #                                 The Carsido calendar is the record of jobs. PITR on.
+#   CarsidoMechanicRequest_{env}  requestId (HASH): a customer's booking request + dispatch state.
+#                                 GSI OfferedToIndex (offeredTo, offerExpiresAt): a mechanic's open offers.
+#                                 GSI OpenOfferIndex (openOffer, offerExpiresAt): SPARSE, only rows
+#                                 with an open offer, so the every-minute sweep reads only those.
+#                                 GSI CustomerIndex (customerUserId, createdAt). PITR on.
 set -euo pipefail
 REGION="${AWS_REGION:-us-west-2}"
 ENVS=("$@"); [ ${#ENVS[@]} -eq 0 ] && ENVS=(dev)
@@ -51,7 +56,22 @@ for ENV in "${ENVS[@]}"; do
       --query 'TableDescription.TableStatus' --output text
   fi
 
-  for T in "CarsidoMechanicConfig_${ENV}" "CarsidoMechanicJob_${ENV}"; do
+  T="CarsidoMechanicRequest_${ENV}"
+  if exists "$T"; then echo "✓ $T exists"; else
+    aws dynamodb create-table --region "$REGION" --table-name "$T" \
+      --attribute-definitions AttributeName=requestId,AttributeType=S AttributeName=offeredTo,AttributeType=S \
+        AttributeName=offerExpiresAt,AttributeType=S AttributeName=openOffer,AttributeType=S \
+        AttributeName=customerUserId,AttributeType=S AttributeName=createdAt,AttributeType=S \
+      --key-schema AttributeName=requestId,KeyType=HASH \
+      --billing-mode PAY_PER_REQUEST --tags $(tag "$ENV") \
+      --global-secondary-indexes '[
+        {"IndexName":"OfferedToIndex","KeySchema":[{"AttributeName":"offeredTo","KeyType":"HASH"},{"AttributeName":"offerExpiresAt","KeyType":"RANGE"}],"Projection":{"ProjectionType":"ALL"}},
+        {"IndexName":"OpenOfferIndex","KeySchema":[{"AttributeName":"openOffer","KeyType":"HASH"},{"AttributeName":"offerExpiresAt","KeyType":"RANGE"}],"Projection":{"ProjectionType":"KEYS_ONLY"}},
+        {"IndexName":"CustomerIndex","KeySchema":[{"AttributeName":"customerUserId","KeyType":"HASH"},{"AttributeName":"createdAt","KeyType":"RANGE"}],"Projection":{"ProjectionType":"ALL"}}]' \
+      --query 'TableDescription.TableStatus' --output text
+  fi
+
+  for T in "CarsidoMechanicConfig_${ENV}" "CarsidoMechanicJob_${ENV}" "CarsidoMechanicRequest_${ENV}"; do
     aws dynamodb wait table-exists --table-name "$T" --region "$REGION"
     aws dynamodb update-continuous-backups --region "$REGION" --table-name "$T" \
       --point-in-time-recovery-specification PointInTimeRecoveryEnabled=true \

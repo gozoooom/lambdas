@@ -50,6 +50,7 @@ export function hardFilter(c, request, service, config) {
   if ((p.standing || "active") !== "active") return `standing_${p.standing}`;
   if (!p.takingJobs) return "not_taking_jobs";
   if ((request.neverMatchMechanicIds || []).includes(p.mechanicUserId)) return "never_match";
+  if ((request.excludeMechanicIds || []).includes(p.mechanicUserId)) return "already_tried";
   const cap = p.capabilities?.[service.capability];
   if (!cap) return "missing_capability";
   if (cap.status === "paused") return "capability_paused";
@@ -230,7 +231,7 @@ export function match(request, candidates, config, now, opts = {}) {
     preferred = hit
       ? { mechanicUserId: hit.profile.mechanicUserId, available: true }
       : { mechanicUserId: request.preferredMechanicUserId, available: false,
-          reason: miss?.reason || "not_found", customerChoice: ["wait_for_preferred", "someone_now"] };
+          reason: miss?.reason || "not_available", customerChoice: ["wait_for_preferred", "someone_now"] };
   }
 
   const matches = passed.slice(0, config.engine.maxCandidates || 5).map((m, i) => ({

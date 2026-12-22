@@ -42,6 +42,9 @@ export function validateConfig(key, v) {
       "locationFreshMinutes", "defaultGapMinutes", "defaultDailyJobLimit", "defaultServiceRadiusMiles", "arrivalBucketMinutes", "maxCandidates"]) {
       need(typeof v[k] === "number" && v[k] >= 0 && v[k] < 10000, `${k} must be a number`);
     }
+    for (const k of ["maxOfferRounds", "minWindowMinutes", "maxWindowHours", "maxDaysAhead"]) {
+      need(Number.isInteger(v[k]) && v[k] > 0 && v[k] < 1000, `${k} must be a whole number > 0`);
+    }
     need(v.driveTime?.provider === "estimate", 'driveTime.provider: only "estimate" exists today');
     need(pos(v.driveTime?.avgSpeedMph) && pos(v.driveTime?.roadFactor), "driveTime.avgSpeedMph and roadFactor > 0");
     need(Array.isArray(v.rankingOrder) && v.rankingOrder.length && v.rankingOrder.every((k) => RANK_KEYS.includes(k)),

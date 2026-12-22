@@ -74,6 +74,10 @@ export const DEFAULT_CONFIG = {
 
   engine: {
     confirmTimeoutMinutes: 30,     // confirm mode: then the request moves to the next mechanic
+    maxOfferRounds: 5,             // mechanics tried per request before it is marked no_match
+    minWindowMinutes: 30,          // shortest arrival window a customer may pick
+    maxWindowHours: 8,             // longest arrival window
+    maxDaysAhead: 30,              // how far ahead a booking may be
     liveMapLeadMinutes: 10,        // customer sees the live map from N min before the appointment
     onTimeMarginMinutes: 10,       // must reach the window with this much to spare
     noLocationExtraMarginMinutes: 20, // mechanic declined location: match from home base, bigger margin

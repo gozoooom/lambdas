@@ -2,7 +2,7 @@
 #
 # wire-mechanic-engine-routes.sh [stage...]   (default: dev)
 #
-# /MechanicPlans (public GET) and /MechanicSettings (Cognito GET+POST) on the
+# /MechanicPlans (public GET), /MechanicSettings + /MechanicJobs (Cognito GET+POST) on the
 # mechanic gateway h7g4lqgvof -> CarsidoMechanicEngine:${stageVariables.lambdaAlias}.
 # Idempotent. Deploys ONLY the stages named (default dev), so staging/prod keep
 # their current route set until the engine is promoted there.
@@ -61,6 +61,8 @@ echo "── /MechanicPlans (public) ──"
 RID=$(ensure_resource MechanicPlans); method "$RID" GET NONE; options "$RID" "GET,OPTIONS"
 echo "── /MechanicSettings (Cognito) ──"
 RID=$(ensure_resource MechanicSettings); method "$RID" GET COGNITO; method "$RID" POST COGNITO; options "$RID" "GET,POST,OPTIONS"
+echo "── /MechanicJobs (Cognito) ──"
+RID=$(ensure_resource MechanicJobs); method "$RID" GET COGNITO; method "$RID" POST COGNITO; options "$RID" "GET,POST,OPTIONS"
 
 echo "── invoke grants (aliases that exist) ──"
 for ALIAS in Dev Staging Prod; do
@@ -75,7 +77,7 @@ echo "── deploy stages: ${STAGES[*]} ──"
 for S in "${STAGES[@]}"; do
   for attempt in 1 2 3 4 5 6; do
     if ID=$(aws apigateway create-deployment --rest-api-id $API --region $REGION --stage-name "$S" \
-        --description "CarsidoMechanicEngine: /MechanicPlans + /MechanicSettings" --query id --output text 2>/dev/null); then
+        --description "CarsidoMechanicEngine routes" --query id --output text 2>/dev/null); then
       echo "  ✓ $S -> $ID"; break
     fi
     [ "$attempt" = 6 ] && { echo "  ✗ $S FAILED"; exit 1; }

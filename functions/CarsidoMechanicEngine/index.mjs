@@ -8,9 +8,17 @@
  *   GET  /MechanicSettings?masterMechanicId= COGNITO. The caller's profile + effective plan.
  *   POST /MechanicSettings {action, masterMechanicId, ...}  COGNITO.
  *        update-settings | set-taking-jobs | update-location | set-capabilities | choose-plan
+ *   GET  /MechanicJobs?masterMechanicId=&from=&to=   COGNITO. My open offers + my jobs.
+ *   POST /MechanicJobs {action, masterMechanicId, ...}  COGNITO.
+ *        accept-offer | decline-offer | job-status | cancel-job
  *
  * DIRECT INVOKE ONLY (IAM; no gateway route, so no customer or mechanic can reach these):
  *   {action:"match", request}                          rank mechanics for a booking request
+ *   {action:"book", customerUserId, request}           create a request and dispatch it
+ *   {action:"choose", requestId, customerUserId, choice}   wait for preferred | someone now
+ *   {action:"customer-cancel", requestId, customerUserId}
+ *   {action:"get-request", requestId}
+ *   {action:"sweep-offers"}                            EventBridge, every minute
  *   {action:"config-get", key, version?}               read a config key
  *   {action:"config-put", key, value, changedBy, note, expectVersion}   new validated version
  *   {action:"config-seed"}                             write defaults.mjs for keys that do not exist yet
@@ -38,6 +46,8 @@ import { effectivePlan } from "./plans.mjs";
 import { match } from "./engine.mjs";
 import { isValidTimeZone } from "./tz.mjs";
 import { DEFAULT_CONFIG, CONFIG_KEYS } from "./defaults.mjs";
+import { makeDispatch } from "./dispatch.mjs";
+import { validateBookingRequest } from "./jobs.mjs";
 
 const REGION = process.env.AWS_REGION || "us-west-2";
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: REGION }), {
@@ -50,6 +60,7 @@ const tables = (context) => {
     config: `CarsidoMechanicConfig${s}`,
     profile: `CarsidoMechanicProfile${s}`,
     job: `CarsidoMechanicJob${s}`,
+    request: `CarsidoMechanicRequest${s}`,
     userShop: `ZoooomMechanicUserShop${s}`,
   };
 };
@@ -307,16 +318,16 @@ async function settings(event, context, T, now) {
 }
 
 // ── direct invoke ───────────────────────────────────────────────────────────
-async function runMatch(T, request, now) {
+async function runMatch(T, request, now, onlyProfile = null) {
   const cfg = await loadAll(ddb, T.config, ["engine", "services", "plans"]);
   const ws = Date.parse(request?.windowStart), we = Date.parse(request?.windowEnd);
   if (!(ws < we)) return { error: "bad_window" };
 
   // Candidates: mechanics taking jobs and in good standing. A Scan is fine at today's
   // size; add a geohash GSI before this table reaches the thousands.
-  const profiles = [];
+  const profiles = onlyProfile ? [onlyProfile] : [];
   let ExclusiveStartKey;
-  do {
+  if (!onlyProfile) do {
     const r = await ddb.send(new ScanCommand({
       TableName: T.profile,
       FilterExpression: "takingJobs = :t AND standing = :a",
@@ -367,10 +378,68 @@ async function staffSetCapability(T, b, now) {
   return { ok: true, capabilities: caps };
 }
 
+function dispatcherFor(T) {
+  return makeDispatch({
+    ddb, T,
+    loadAll: (keys) => loadAll(ddb, T.config, keys),
+    matchFor: (request, now, profile) => runMatch(T, request, now, profile || null),
+    getProfile: (id) => getProfile(T, id),
+  });
+}
+
+// ── HTTP: /MechanicJobs (Cognito) ───────────────────────────────────────────
+async function mechanicJobs(event, context, T, now) {
+  const caller = verifiedCaller(event, context);
+  if (!caller.ok) return reply(401, { error: caller.reason, detail: caller.detail });
+  const method = event.httpMethod;
+  const body = method === "POST" ? JSON.parse(event.body || "{}") : {};
+  const q = event.queryStringParameters || {};
+  const masterMechanicId = str(method === "GET" ? q.masterMechanicId : body.masterMechanicId);
+  if (!masterMechanicId) return reply(400, { error: "masterMechanicId required" });
+  if (!(await activeMember(T, caller.userId, masterMechanicId))) return reply(403, { error: "not_a_member_of_this_shop" });
+  const d = dispatcherFor(T);
+
+  if (method === "GET") {
+    const from = Date.parse(q.from) || now - 86400000;
+    const to = Date.parse(q.to) || now + 14 * 86400000;
+    if (to - from > 62 * 86400000) return reply(400, { error: "range at most 62 days" });
+    return reply(200, await d.myOffersAndJobs(caller.userId, new Date(from).toISOString(), new Date(to).toISOString(), now));
+  }
+
+  const action = str(body.action, 40);
+  const id = str(body.requestId || body.jobId, 80);
+  if (!id) return reply(400, { error: "requestId or jobId required" });
+  let r;
+  if (action === "accept-offer") r = await d.accept(id, caller.userId, now);
+  else if (action === "decline-offer") r = await d.decline(id, caller.userId, str(body.reason, 200), now);
+  else if (action === "job-status") r = await d.setJobStatus(id, caller.userId, str(body.status, 20), now);
+  else if (action === "cancel-job") r = await d.mechanicCancel(id, caller.userId, str(body.reason, 300), now);
+  else return reply(400, { error: "unknown_action", actions: ["accept-offer", "decline-offer", "job-status", "cancel-job"] });
+  const { http = 200, ...rest } = r;
+  if (rest.job) { const { customerUserId, ...job } = rest.job; rest.job = job; } // mechanic never gets the customer id
+  return reply(http, rest);
+}
+
 async function direct(event, T, now) {
   switch (event.action) {
     case "match":
       return runMatch(T, event.request, now);
+    case "book": {
+      const customerUserId = str(event.customerUserId, 80);
+      if (!customerUserId) return { error: "customerUserId required" };
+      const cfg = await loadAll(ddb, T.config, ["engine", "services"]);
+      const { request, errors } = validateBookingRequest(event.request, { engine: cfg.engine.value, services: cfg.services.value }, now);
+      if (errors.length) return { error: "invalid_request", errors };
+      return dispatcherFor(T).book(customerUserId, request, now);
+    }
+    case "choose":
+      return dispatcherFor(T).choose(str(event.requestId, 80), str(event.customerUserId, 80), event.choice, now);
+    case "customer-cancel":
+      return dispatcherFor(T).customerCancel(str(event.requestId, 80), str(event.customerUserId, 80), now);
+    case "get-request":
+      return (await dispatcherFor(T).getRequest(str(event.requestId, 80))) || { error: "not_found" };
+    case "sweep-offers":
+      return dispatcherFor(T).sweep(now);
     case "config-get":
       return event.version != null
         ? (await getConfigVersion(ddb, T.config, event.key, event.version)) || { error: "not_found" }
@@ -410,6 +479,7 @@ export const handler = async (event, context) => {
     const path = event.resource || event.path || "";
     if (path.endsWith("/MechanicPlans") && event.httpMethod === "GET") return await publicPlans(T, now);
     if (path.endsWith("/MechanicSettings")) return await settings(event, context, T, now);
+    if (path.endsWith("/MechanicJobs")) return await mechanicJobs(event, context, T, now);
     return reply(404, { error: "not_found" });
   } catch (e) {
     if (e instanceof SyntaxError) return reply(400, { error: "invalid_json" });

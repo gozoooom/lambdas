@@ -1,0 +1,370 @@
+/**
+ * Booking + dispatch. Turns a match into a booked job.
+ *
+ *   book(request)        -> match -> instant mechanic: job created now
+ *                                 -> confirm mechanic: offer with a deadline (engine.confirmTimeoutMinutes)
+ *   accept / decline     -> by the offered mechanic only
+ *   sweep                -> expired offers move to the next mechanic (EventBridge, every minute)
+ *   mechanic cancels     -> strike recorded, the customer is re-dispatched automatically
+ *
+ * NO DOUBLE-BOOKING. Two customers can match the same free mechanic at the same
+ * moment. Every booking is ONE TransactWrite: bump the mechanic's bookingSeq
+ * (conditional on the value read BEFORE their calendar was read), put the job, and
+ * flip the request. If anything changed the mechanic's calendar in between, the
+ * transaction fails and the loser is re-matched against the fresh calendar. A
+ * check-then-write would pass both.
+ *
+ * ON-TIME IS RE-CHECKED AT BOOKING. An offer can sit for 30 minutes; traffic, a new
+ * job or the clock may make it impossible by the time the mechanic taps Accept.
+ * Accept re-runs the full engine for that one mechanic and refuses if they would now
+ * be late, then re-dispatches the customer.
+ *
+ * Notifications are a stub (`notify`): a structured log line + the request timeline.
+ * Push/SMS delivery plugs in there.
+ */
+import { randomUUID } from "node:crypto";
+import { GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { canTransition, nextStep, REQUEST_FINAL, JOB_TRANSITIONS } from "./jobs.mjs";
+
+const iso = (t) => new Date(t).toISOString();
+
+export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile }) {
+  const event = (kind, now, extra = {}) => ({ kind, at: iso(now), ...extra });
+
+  function notify(kind, to, payload, now) {
+    console.log(JSON.stringify({ notify: kind, to, ...payload, at: iso(now) }));
+    return event(`notify:${kind}`, now, { to });
+  }
+
+  async function getRequest(requestId) {
+    const r = await ddb.send(new GetCommand({ TableName: T.request, Key: { requestId } }));
+    return r.Item || null;
+  }
+  async function getJob(jobId) {
+    const r = await ddb.send(new GetCommand({ TableName: T.job, Key: { jobId } }));
+    return r.Item || null;
+  }
+
+  /**
+   * Update a request. DynamoDB refuses unused placeholders, so names/values are
+   * only added when used. `cond` may reference #s (status) and its own values.
+   */
+  async function saveRequest(row, set, remove = [], cond, condValues = {}, timeline = []) {
+    const names = {}, values = { ...condValues };
+    const parts = [];
+    for (const [k, v] of Object.entries(set)) {
+      names[`#${k}`] = k; values[`:${k}`] = v; parts.push(`#${k} = :${k}`);
+    }
+    if (timeline.length) {
+      names["#tl"] = "timeline"; values[":tl"] = timeline; values[":empty"] = [];
+      parts.push("#tl = list_append(if_not_exists(#tl, :empty), :tl)");
+    }
+    if (cond && cond.includes("#s")) names["#s"] = "status";
+    const rem = remove.filter((k) => !(k in set)).map((k) => { names[`#${k}`] = k; return `#${k}`; });
+    await ddb.send(new UpdateCommand({
+      TableName: T.request, Key: { requestId: row.requestId },
+      UpdateExpression: `SET ${parts.join(", ")}${rem.length ? ` REMOVE ${rem.join(", ")}` : ""}`,
+      ConditionExpression: cond,
+      ExpressionAttributeNames: names,
+      ExpressionAttributeValues: Object.keys(values).length ? values : undefined,
+    }));
+  }
+
+  /**
+   * Create the job for one mechanic, atomically. `expect` guards the request state
+   * (e.g. still offered to this mechanic). Returns { ok, job } or { ok:false, reason }.
+   */
+  async function bookFor(row, mechanicUserId, now, expect) {
+    const profile = await getProfile(mechanicUserId); // read bookingSeq BEFORE the calendar
+    if (!profile) return { ok: false, reason: "no_profile" };
+    const seen = profile.bookingSeq ?? 0;
+    const check = await matchFor(row.request, now, profile);
+    const m = check.matches?.[0];
+    if (!m) return { ok: false, reason: check.rejected?.[0]?.reason || check.error || "not_on_time" };
+
+    const job = {
+      jobId: `job_${randomUUID()}`, requestId: row.requestId, customerUserId: row.customerUserId,
+      mechanicUserId, masterMechanicId: profile.masterMechanicId,
+      serviceType: row.request.serviceType, vehicleType: row.request.vehicleType,
+      location: row.request.location, addressLabel: row.request.addressLabel, notes: row.request.notes,
+      windowStart: row.request.windowStart, windowEnd: row.request.windowEnd,
+      startAt: m.arrivalAt, endAt: m.endAt, driveMinutes: m.driveMinutes,
+      bookingMode: m.bookingMode, status: "booked", createdAt: iso(now), updatedAt: iso(now),
+      timeline: [event("booked", now, { mechanicUserId })],
+    };
+    const reqNames = { "#s": "status", "#tl": "timeline" };
+    const reqValues = {
+      ":booked": "booked", ":job": job.jobId, ":mech": mechanicUserId, ":now": iso(now),
+      ":tl": [event("booked", now, { mechanicUserId, jobId: job.jobId, arrivalAt: m.arrivalAt })], ":empty": [],
+      ...expect.values,
+    };
+    try {
+      await ddb.send(new TransactWriteCommand({
+        TransactItems: [
+          { Update: {
+            TableName: T.profile, Key: { mechanicUserId },
+            UpdateExpression: "SET bookingSeq = :next",
+            ConditionExpression: seen === 0 ? "attribute_not_exists(bookingSeq) OR bookingSeq = :seen" : "bookingSeq = :seen",
+            ExpressionAttributeValues: { ":next": seen + 1, ":seen": seen },
+          } },
+          { Put: { TableName: T.job, Item: job, ConditionExpression: "attribute_not_exists(jobId)" } },
+          { Update: {
+            TableName: T.request, Key: { requestId: row.requestId },
+            UpdateExpression: "SET #s = :booked, jobId = :job, mechanicUserId = :mech, bookedAt = :now, updatedAt = :now, "
+              + "#tl = list_append(if_not_exists(#tl, :empty), :tl) REMOVE openOffer, offeredTo, offerExpiresAt",
+            ConditionExpression: expect.cond,
+            ExpressionAttributeNames: { ...reqNames, ...(expect.names || {}) },
+            ExpressionAttributeValues: reqValues,
+          } },
+        ],
+      }));
+    } catch (e) {
+      if (e.name === "TransactionCanceledException") {
+        const reasons = (e.CancellationReasons || []).map((r) => r.Code);
+        return { ok: false, reason: reasons[0] === "ConditionalCheckFailed" ? "calendar_changed" : "request_changed", retry: true, codes: reasons };
+      }
+      throw e;
+    }
+    const tl = [
+      notify("job_booked", { mechanicUserId }, { jobId: job.jobId, arrivalAt: job.startAt }, now),
+      notify("job_booked", { customerUserId: row.customerUserId }, { jobId: job.jobId, arrivalAt: job.startAt }, now),
+    ];
+    await saveRequest(row, { updatedAt: iso(now) }, [], undefined, {}, tl).catch(() => {});
+    return { ok: true, job };
+  }
+
+  /**
+   * Run dispatch rounds until the request is booked, offered, or out of options.
+   * `row` must be the fresh request row; `guard` is the state we expect it to be in.
+   */
+  async function dispatch(row, now, guard = { cond: "#s = :st", values: { ":st": row.status } }) {
+    const { engine } = await loadAll(["engine"]);
+    const maxRounds = engine.value.maxOfferRounds ?? 5;
+    let tried = [...(row.tried || [])];
+
+    for (let attempt = 0; attempt < maxRounds + 3; attempt++) {
+      const result = await matchFor({ ...row.request, excludeMechanicIds: tried }, now);
+      const step = nextStep(tried.length, result, row.request.ifPreferredUnavailable, maxRounds);
+
+      if (step.kind === "book") {
+        const r = await bookFor({ ...row, tried }, step.match.mechanicUserId, now, guard);
+        if (r.ok) return { status: "booked", requestId: row.requestId, job: r.job };
+        if (r.reason === "request_changed") return { status: "conflict", requestId: row.requestId, reason: r.reason };
+        if (r.retry) continue;              // calendar changed under us: re-match against the fresh one
+        tried.push(step.match.mechanicUserId); // no longer on time: try the next mechanic
+        continue;
+      }
+
+      if (step.kind === "offer") {
+        const m = step.match;
+        tried.push(m.mechanicUserId);
+        const expiresAt = iso(now + (engine.value.confirmTimeoutMinutes ?? 30) * 60000);
+        const tl = [
+          event("offered", now, { mechanicUserId: m.mechanicUserId, expiresAt, round: tried.length }),
+          notify("job_offer", { mechanicUserId: m.mechanicUserId }, { requestId: row.requestId, arrivalAt: m.arrivalAt, expiresAt }, now),
+        ];
+        await saveRequest(row, {
+          status: "offered", offeredTo: m.mechanicUserId, offerExpiresAt: expiresAt, openOffer: "1",
+          offerArrivalAt: m.arrivalAt, tried, updatedAt: iso(now),
+        }, ["jobId", "mechanicUserId"], guard.cond, guard.values, tl);
+        return { status: "offered", requestId: row.requestId, offeredTo: m.mechanicUserId, offerExpiresAt: expiresAt, arrivalAt: m.arrivalAt };
+      }
+
+      // needs_choice / waiting_for_preferred / no_match
+      const status = step.kind;
+      const tl = [event(status, now, { reason: step.reason, preferred: step.preferred })];
+      if (status === "no_match") tl.push(notify("no_match", { customerUserId: row.customerUserId }, { requestId: row.requestId, reason: step.reason }, now));
+      await saveRequest(row, { status, tried, updatedAt: iso(now), ...(step.reason ? { reason: step.reason } : {}) },
+        ["openOffer", "offeredTo", "offerExpiresAt", "jobId", "mechanicUserId"], guard.cond, guard.values, tl);
+      return { status, requestId: row.requestId, reason: step.reason, preferred: step.preferred };
+    }
+    await saveRequest(row, { status: "no_match", reason: "retries_exhausted", tried, updatedAt: iso(now) },
+      ["openOffer", "offeredTo", "offerExpiresAt", "jobId", "mechanicUserId"], guard.cond, guard.values);
+    return { status: "no_match", requestId: row.requestId, reason: "retries_exhausted" };
+  }
+
+  // ── customer (direct invoke today; a consumer route in phase 5) ──────────────
+  async function book(customerUserId, request, now) {
+    const row = {
+      requestId: `req_${randomUUID()}`, customerUserId, request, status: "new", tried: [],
+      createdAt: iso(now), updatedAt: iso(now), timeline: [event("created", now)],
+    };
+    await ddb.send(new PutCommand({ TableName: T.request, Item: row, ConditionExpression: "attribute_not_exists(requestId)" }));
+    return dispatch(row, now);
+  }
+
+  /** Customer answers the preferred-mechanic question. */
+  async function choose(requestId, customerUserId, choice, now) {
+    const row = await getRequest(requestId);
+    if (!row || row.customerUserId !== customerUserId) return { error: "not_found" };
+    if (!["needs_choice", "waiting_for_preferred"].includes(row.status)) return { error: "not_waiting_for_choice", status: row.status };
+    if (!["someone_now", "wait"].includes(choice)) return { error: 'choice: "someone_now" | "wait"' };
+    row.request = { ...row.request, ifPreferredUnavailable: choice };
+    await saveRequest(row, { request: row.request, updatedAt: iso(now) }, [], "#s = :st", { ":st": row.status },
+      [event("customer_choice", now, { choice })]);
+    return dispatch(row, now);
+  }
+
+  async function customerCancel(requestId, customerUserId, now) {
+    const row = await getRequest(requestId);
+    if (!row || row.customerUserId !== customerUserId) return { error: "not_found" };
+    if (row.status === "cancelled") return { status: "cancelled", requestId };
+    if (row.jobId) {
+      const job = await getJob(row.jobId);
+      if (job && !canTransition(job.status, "cancelled")) return { error: "too_late_to_cancel", jobStatus: job.status };
+      // Fees and the free-cancel window come with the cancellation policy (numbers TBD).
+      await ddb.send(new UpdateCommand({
+        TableName: T.job, Key: { jobId: row.jobId },
+        UpdateExpression: "SET #s = :c, cancelledBy = :who, updatedAt = :now, timeline = list_append(timeline, :tl)",
+        ConditionExpression: "#s IN (:b, :e, :a)",
+        ExpressionAttributeNames: { "#s": "status" },
+        ExpressionAttributeValues: { ":c": "cancelled", ":who": "customer", ":now": iso(now), ":b": "booked", ":e": "en_route", ":a": "arrived",
+          ":tl": [event("cancelled", now, { by: "customer" })] },
+      }));
+      if (job) notify("job_cancelled", { mechanicUserId: job.mechanicUserId }, { jobId: row.jobId, by: "customer" }, now);
+    }
+    await saveRequest(row, { status: "cancelled", cancelledBy: "customer", updatedAt: iso(now) },
+      ["openOffer", "offeredTo", "offerExpiresAt"], undefined, {}, [event("cancelled", now, { by: "customer" })]);
+    return { status: "cancelled", requestId };
+  }
+
+  // ── mechanic ────────────────────────────────────────────────────────────────
+  async function accept(requestId, mechanicUserId, now) {
+    const row = await getRequest(requestId);
+    if (!row || row.offeredTo !== mechanicUserId || row.status !== "offered") return { http: 404, error: "no_open_offer" };
+    if (Date.parse(row.offerExpiresAt) <= now) return { http: 410, error: "offer_expired" };
+    const guard = {
+      cond: "#s = :offered AND offeredTo = :me AND offerExpiresAt = :exp",
+      values: { ":offered": "offered", ":me": mechanicUserId, ":exp": row.offerExpiresAt },
+    };
+    const r = await bookFor(row, mechanicUserId, now, guard);
+    if (r.ok) return { http: 200, status: "booked", job: r.job };
+    if (r.reason === "request_changed") return { http: 409, error: "offer_no_longer_open" };
+    // Accepting would now make them late (or their calendar changed): pass it on.
+    const fresh = await getRequest(requestId);
+    const next = await dispatch(fresh, now, guard);
+    return { http: 409, error: "no_longer_on_time", reason: r.reason, request: next.status };
+  }
+
+  async function decline(requestId, mechanicUserId, reason, now) {
+    const row = await getRequest(requestId);
+    if (!row || row.offeredTo !== mechanicUserId || row.status !== "offered") return { http: 404, error: "no_open_offer" };
+    await saveRequest(row, { updatedAt: iso(now) }, [], undefined, {},
+      [event("declined", now, { mechanicUserId, reason: reason || null })]);
+    const next = await dispatch(row, now, {
+      cond: "#s = :offered AND offeredTo = :me", values: { ":offered": "offered", ":me": mechanicUserId },
+    });
+    return { http: 200, status: "declined", request: next.status };
+  }
+
+  /** EventBridge, every minute: expired offers go to the next mechanic. */
+  async function sweep(now) {
+    const r = await ddb.send(new QueryCommand({
+      TableName: T.request, IndexName: "OpenOfferIndex",
+      KeyConditionExpression: "openOffer = :o AND offerExpiresAt <= :now",
+      ExpressionAttributeValues: { ":o": "1", ":now": iso(now) }, Limit: 50,
+    }));
+    const out = [];
+    for (const item of r.Items || []) {
+      const row = await getRequest(item.requestId);
+      if (!row || row.status !== "offered") continue;
+      const guard = {
+        cond: "#s = :offered AND offeredTo = :me AND offerExpiresAt = :exp",
+        values: { ":offered": "offered", ":me": row.offeredTo, ":exp": row.offerExpiresAt },
+      };
+      try {
+        await saveRequest(row, { updatedAt: iso(now) }, [], guard.cond, guard.values,
+          [event("offer_expired", now, { mechanicUserId: row.offeredTo })]);
+        const next = await dispatch(row, now, guard);
+        out.push({ requestId: row.requestId, expired: row.offeredTo, now: next.status });
+      } catch (e) {
+        if (e.name !== "ConditionalCheckFailedException") throw e; // accepted/declined meanwhile: fine
+      }
+    }
+    return { swept: out.length, results: out };
+  }
+
+  async function myOffersAndJobs(mechanicUserId, fromIso, toIso, now) {
+    const [offers, jobs] = await Promise.all([
+      ddb.send(new QueryCommand({
+        TableName: T.request, IndexName: "OfferedToIndex",
+        KeyConditionExpression: "offeredTo = :m AND offerExpiresAt > :now",
+        ExpressionAttributeValues: { ":m": mechanicUserId, ":now": iso(now) },
+      })),
+      ddb.send(new QueryCommand({
+        TableName: T.job, IndexName: "MechanicStartIndex",
+        KeyConditionExpression: "mechanicUserId = :m AND startAt BETWEEN :a AND :b",
+        ExpressionAttributeValues: { ":m": mechanicUserId, ":a": fromIso, ":b": toIso },
+      })),
+    ]);
+    // A mechanic sees the job, the window and the address; never the customer's id or history.
+    const offerView = (o) => ({ requestId: o.requestId, serviceType: o.request.serviceType, vehicleType: o.request.vehicleType,
+      addressLabel: o.request.addressLabel, location: o.request.location, windowStart: o.request.windowStart,
+      windowEnd: o.request.windowEnd, arrivalAt: o.offerArrivalAt, notes: o.request.notes, offerExpiresAt: o.offerExpiresAt });
+    const jobView = ({ customerUserId, timeline, ...j }) => ({ ...j, timeline });
+    return {
+      offers: (offers.Items || []).filter((o) => o.status === "offered").map(offerView),
+      jobs: (jobs.Items || []).map(jobView),
+    };
+  }
+
+  async function setJobStatus(jobId, mechanicUserId, to, now) {
+    const job = await getJob(jobId);
+    if (!job || job.mechanicUserId !== mechanicUserId) return { http: 404, error: "not_found" };
+    if (!canTransition(job.status, to) || to === "cancelled") {
+      return { http: 409, error: "bad_transition", from: job.status, to, allowed: (JOB_TRANSITIONS_FOR(job.status)) };
+    }
+    const stamp = { en_route: "enRouteAt", arrived: "arrivedAt", in_progress: "startedAt", completed: "completedAt" }[to];
+    await ddb.send(new UpdateCommand({
+      TableName: T.job, Key: { jobId },
+      UpdateExpression: `SET #s = :to, ${stamp} = :now, updatedAt = :now, timeline = list_append(timeline, :tl)`,
+      ConditionExpression: "#s = :from AND mechanicUserId = :me",
+      ExpressionAttributeNames: { "#s": "status" },
+      ExpressionAttributeValues: { ":to": to, ":from": job.status, ":me": mechanicUserId, ":now": iso(now), ":tl": [event(to, now)] },
+    }));
+    if (to === "en_route") notify("mechanic_on_the_way", { customerUserId: job.customerUserId }, { jobId }, now);
+    if (to === "arrived") notify("mechanic_arrived", { customerUserId: job.customerUserId }, { jobId }, now);
+    if (to === "completed") notify("job_completed_rate", { customerUserId: job.customerUserId, mechanicUserId }, { jobId }, now);
+    return { http: 200, jobId, status: to };
+  }
+
+  /** Mechanic cancels a booked job: a strike, and the customer is re-dispatched. */
+  async function mechanicCancel(jobId, mechanicUserId, reason, now) {
+    const job = await getJob(jobId);
+    if (!job || job.mechanicUserId !== mechanicUserId) return { http: 404, error: "not_found" };
+    if (!canTransition(job.status, "cancelled")) return { http: 409, error: "too_late_to_cancel", status: job.status };
+    const hoursBefore = (Date.parse(job.startAt) - now) / 3600000;
+    await ddb.send(new TransactWriteCommand({ TransactItems: [
+      { Update: {
+        TableName: T.job, Key: { jobId },
+        UpdateExpression: "SET #s = :c, cancelledBy = :who, cancelReason = :r, updatedAt = :now, timeline = list_append(timeline, :tl)",
+        ConditionExpression: "#s = :from AND mechanicUserId = :me",
+        ExpressionAttributeNames: { "#s": "status" },
+        ExpressionAttributeValues: { ":c": "cancelled", ":who": "mechanic", ":r": reason || null, ":now": iso(now),
+          ":from": job.status, ":me": mechanicUserId, ":tl": [event("cancelled", now, { by: "mechanic", reason: reason || null })] },
+      } },
+      { Update: {
+        // Strike log only. Thresholds and penalties come from the cancellation policy (TBD).
+        TableName: T.profile, Key: { mechanicUserId },
+        UpdateExpression: "SET strikes = list_append(if_not_exists(strikes, :e), :s), bookingSeq = if_not_exists(bookingSeq, :z) + :one",
+        ExpressionAttributeValues: { ":e": [], ":z": 0, ":one": 1,
+          ":s": [{ jobId, at: iso(now), kind: "mechanic_cancel", hoursBefore: Math.round(hoursBefore * 10) / 10, reason: reason || null }] },
+      } },
+    ] }));
+    const row = await getRequest(job.requestId);
+    let next = null;
+    if (row && row.status === "booked" && row.jobId === jobId) {
+      notify("mechanic_cancelled_rebooking", { customerUserId: row.customerUserId }, { requestId: row.requestId }, now);
+      const tried = [...new Set([...(row.tried || []), mechanicUserId])];
+      // Re-dispatch from the same request. The customer keeps their window.
+      next = await dispatch({ ...row, tried, status: "booked" }, now,
+        { cond: "#s = :b AND jobId = :j", values: { ":b": "booked", ":j": jobId } });
+    }
+    return { http: 200, jobId, status: "cancelled", strikeRecorded: true, customerRedispatch: next?.status ?? null };
+  }
+
+  return { book, choose, customerCancel, accept, decline, sweep, myOffersAndJobs, setJobStatus, mechanicCancel, getRequest, REQUEST_FINAL };
+}
+
+// The error lists what IS allowed (cancel has its own action).
+function JOB_TRANSITIONS_FOR(s) { return (JOB_TRANSITIONS[s] || []).filter((x) => x !== "cancelled"); }

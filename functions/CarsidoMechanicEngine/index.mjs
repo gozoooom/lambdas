@@ -1,0 +1,420 @@
+/**
+ * CarsidoMechanicEngine: the mobile-mechanic backend, phase 1 (dev first).
+ * Mechanic settings, plan pricing from versioned config, and matching engine v1.
+ *
+ * HTTP (mechanic gateway h7g4lqgvof, ${stageVariables.lambdaAlias}):
+ *   GET  /MechanicPlans                      PUBLIC. Current plan prices + launch offer + service catalog,
+ *                                            for the sign-up screen. Says `sample:true` while prices are TBD.
+ *   GET  /MechanicSettings?masterMechanicId= COGNITO. The caller's profile + effective plan.
+ *   POST /MechanicSettings {action, masterMechanicId, ...}  COGNITO.
+ *        update-settings | set-taking-jobs | update-location | set-capabilities | choose-plan
+ *
+ * DIRECT INVOKE ONLY (IAM; no gateway route, so no customer or mechanic can reach these):
+ *   {action:"match", request}                          rank mechanics for a booking request
+ *   {action:"config-get", key, version?}               read a config key
+ *   {action:"config-put", key, value, changedBy, note, expectVersion}   new validated version
+ *   {action:"config-seed"}                             write defaults.mjs for keys that do not exist yet
+ *   {action:"staff-set-capability", mechanicUserId, capability, status, by, note}
+ *
+ * WHO IS A MECHANIC. A mobile mechanic is a PERSON who drives to the customer, so the
+ * profile is keyed on the Cognito sub (mechanicUserId), with masterMechanicId (the
+ * shop) as an attribute + GSI. Every HTTP write proves the caller is an ACTIVE member
+ * of that shop in ZoooomMechanicUserShop_{env}: a verified token alone only proves
+ * who you are, not which shop you work for.
+ *
+ * WHAT A MECHANIC CAN NEVER SET THEMSELVES: a capability's VERIFIED or PAUSED status,
+ * their standing, their stats. Those are staff/outcome-owned.
+ *
+ * LOCATION is stored only while Taking jobs is ON and the mechanic consented, and is
+ * cleared when they switch off. The app asks for "While using the app", never "Always".
+ */
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import {
+  DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
+import { verifiedCaller, envFromContext } from "./mechanicAuth.mjs";
+import { loadConfig, loadAll, putConfig, validateConfig, getConfigVersion } from "./config.mjs";
+import { effectivePlan } from "./plans.mjs";
+import { match } from "./engine.mjs";
+import { isValidTimeZone } from "./tz.mjs";
+import { DEFAULT_CONFIG, CONFIG_KEYS } from "./defaults.mjs";
+
+const REGION = process.env.AWS_REGION || "us-west-2";
+const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: REGION }), {
+  marshallOptions: { removeUndefinedValues: true },
+});
+
+const tables = (context) => {
+  const s = `_${envFromContext(context)}`;
+  return {
+    config: `CarsidoMechanicConfig${s}`,
+    profile: `CarsidoMechanicProfile${s}`,
+    job: `CarsidoMechanicJob${s}`,
+    userShop: `ZoooomMechanicUserShop${s}`,
+  };
+};
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "Content-Type,Authorization",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+  "Content-Type": "application/json",
+};
+const reply = (statusCode, obj, extra = {}) => ({ statusCode, headers: { ...CORS, ...extra }, body: JSON.stringify(obj) });
+const str = (v, max = 120) => (typeof v === "string" ? v.slice(0, max).trim() : undefined);
+
+const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+// ── shop membership ─────────────────────────────────────────────────────────
+async function activeMember(T, userId, masterMechanicId) {
+  const r = await ddb.send(new GetCommand({ TableName: T.userShop, Key: { userId, mechanicId: masterMechanicId } }));
+  return r.Item && (r.Item.status || "active") === "active" ? r.Item : null;
+}
+
+async function getProfile(T, mechanicUserId) {
+  const r = await ddb.send(new GetCommand({ TableName: T.profile, Key: { mechanicUserId } }));
+  return r.Item || null;
+}
+
+function monthStartIso(now) {
+  const d = new Date(now);
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)).toISOString();
+}
+
+async function jobsBetween(T, mechanicUserId, fromIso, toIso) {
+  const out = [];
+  let ExclusiveStartKey;
+  do {
+    const r = await ddb.send(new QueryCommand({
+      TableName: T.job, IndexName: "MechanicStartIndex",
+      KeyConditionExpression: "mechanicUserId = :m AND startAt BETWEEN :a AND :b",
+      ExpressionAttributeValues: { ":m": mechanicUserId, ":a": fromIso, ":b": toIso },
+      ExclusiveStartKey,
+    }));
+    out.push(...(r.Items || []));
+    ExclusiveStartKey = r.LastEvaluatedKey;
+  } while (ExclusiveStartKey);
+  return out.filter((j) => j.status !== "cancelled");
+}
+
+/** Public view of a profile: never echoes stats internals or staff notes. */
+function profileView(p) {
+  if (!p) return null;
+  const { mechanicUserId, masterMechanicId, bookingMode, takingJobs, timeZone, weeklyHours, dailyJobLimit,
+    gapMinutes, homeBase, serviceRadiusMiles, vehicleTypes, tools, typicalMinutes, locationConsent,
+    capabilities, plan, standing, joinedAt, updatedAt } = p;
+  return { mechanicUserId, masterMechanicId, bookingMode, takingJobs: !!takingJobs, timeZone, weeklyHours,
+    dailyJobLimit, gapMinutes, homeBase, serviceRadiusMiles, vehicleTypes, tools, typicalMinutes,
+    locationConsent: !!locationConsent, capabilities: capabilities || {}, plan, standing: standing || "active",
+    joinedAt, updatedAt };
+}
+
+// ── settings validation ─────────────────────────────────────────────────────
+function validateSettings(b, eng) {
+  const set = {}, err = [];
+  if (b.bookingMode !== undefined) {
+    if (!["instant", "confirm"].includes(b.bookingMode)) err.push('bookingMode: "instant" or "confirm"');
+    else set.bookingMode = b.bookingMode;
+  }
+  if (b.timeZone !== undefined) {
+    if (typeof b.timeZone !== "string" || !isValidTimeZone(b.timeZone)) err.push("timeZone: an IANA zone, e.g. America/Los_Angeles");
+    else set.timeZone = b.timeZone;
+  }
+  if (b.weeklyHours !== undefined) {
+    const wh = {};
+    const ok = b.weeklyHours && typeof b.weeklyHours === "object" && Object.entries(b.weeklyHours).every(([d, rs]) =>
+      DAYS.includes(d) && Array.isArray(rs) && rs.length <= 3 && rs.every((r) =>
+        Array.isArray(r) && r.length === 2 && HHMM.test(r[0]) && HHMM.test(r[1]) && r[0] < r[1]) && (wh[d] = rs));
+    if (!ok) err.push('weeklyHours: {"mon":[["08:00","17:00"]], ...} up to 3 ranges a day, open < close');
+    else set.weeklyHours = wh;
+  }
+  const num = (k, lo, hi, int = true) => {
+    if (b[k] === undefined) return;
+    const v = b[k];
+    if (typeof v !== "number" || v < lo || v > hi || (int && !Number.isInteger(v))) err.push(`${k}: ${lo}-${hi}`);
+    else set[k] = v;
+  };
+  num("dailyJobLimit", 1, 20);
+  num("gapMinutes", 0, 120);
+  num("serviceRadiusMiles", 1, 100, false);
+  if (b.homeBase !== undefined) {
+    const h = b.homeBase;
+    if (!h || typeof h.lat !== "number" || typeof h.lng !== "number" || Math.abs(h.lat) > 90 || Math.abs(h.lng) > 180) {
+      err.push("homeBase: {lat, lng}");
+    } else set.homeBase = { lat: h.lat, lng: h.lng, label: str(h.label, 120) };
+  }
+  const list = (k) => {
+    if (b[k] === undefined) return;
+    if (!Array.isArray(b[k]) || b[k].length > 30 || !b[k].every((x) => typeof x === "string" && x.length <= 40)) {
+      err.push(`${k}: up to 30 short strings`);
+    } else set[k] = [...new Set(b[k].map((x) => x.trim().toLowerCase()).filter(Boolean))];
+  };
+  list("vehicleTypes");
+  list("tools");
+  if (b.typicalMinutes !== undefined) {
+    const t = b.typicalMinutes;
+    if (!t || typeof t !== "object" || !Object.values(t).every((v) => Number.isInteger(v) && v >= 10 && v <= 600)) {
+      err.push("typicalMinutes: {serviceType: 10-600}");
+    } else set.typicalMinutes = t;
+  }
+  if (b.locationConsent !== undefined) set.locationConsent = b.locationConsent === true;
+  return { set, err };
+}
+
+async function upsertProfile(T, caller, masterMechanicId, set, now) {
+  const names = {}, values = { ":now": new Date(now).toISOString(), ":shop": masterMechanicId };
+  const parts = ["masterMechanicId = :shop", "updatedAt = :now", "joinedAt = if_not_exists(joinedAt, :now)"];
+  // First-write defaults, skipped when this call sets the field itself (DynamoDB
+  // refuses two SETs on one path in a single expression).
+  if (!("standing" in set)) { parts.push("standing = if_not_exists(standing, :active)"); values[":active"] = "active"; }
+  if (!("takingJobs" in set)) { parts.push("takingJobs = if_not_exists(takingJobs, :f)"); values[":f"] = false; }
+  for (const [k, v] of Object.entries(set)) {
+    names[`#${k}`] = k; values[`:${k}`] = v; parts.push(`#${k} = :${k}`);
+  }
+  const r = await ddb.send(new UpdateCommand({
+    TableName: T.profile, Key: { mechanicUserId: caller.userId },
+    UpdateExpression: `SET ${parts.join(", ")}`,
+    ExpressionAttributeNames: Object.keys(names).length ? names : undefined,
+    ExpressionAttributeValues: values, ReturnValues: "ALL_NEW",
+  }));
+  return r.Attributes;
+}
+
+async function planFor(T, profile, now) {
+  const plans = await loadConfig(ddb, T.config, "plans");
+  const jobs = profile?.mechanicUserId
+    ? await jobsBetween(T, profile.mechanicUserId, monthStartIso(now), new Date(now + 40 * 86400000).toISOString())
+    : [];
+  const thisMonth = jobs.filter((j) => j.startAt.slice(0, 7) === new Date(now).toISOString().slice(0, 7)).length;
+  return effectivePlan(profile, plans, now, thisMonth);
+}
+
+// ── HTTP: /MechanicPlans (public) ───────────────────────────────────────────
+async function publicPlans(T, now) {
+  const { plans, customerFees, services } = await loadAll(ddb, T.config, ["plans", "customerFees", "services"]);
+  const p = plans.value;
+  const offerLive = p.launchOffer?.enabled && now < Date.parse(p.launchOffer.endsAt);
+  return reply(200, {
+    sample: !!p.sample,
+    currency: p.currency,
+    tiers: p.tiers,
+    defaultTier: p.defaultTier,
+    launchOffer: offerLive ? p.launchOffer : null,
+    customerFeesAbsorbed: customerFees.value.absorb?.enabled ? {
+      startsAt: customerFees.value.absorb.startsAt, endsAt: customerFees.value.absorb.endsAt,
+      cardFee: !!customerFees.value.absorb.cardFee, bookingFee: !!customerFees.value.absorb.bookingFee,
+      tax: !!customerFees.value.absorb.tax,
+    } : null,
+    services: Object.fromEntries(Object.entries(services.value).map(([k, s]) =>
+      [k, { label: s.label, capability: s.capability, requiresVerified: !!s.requiresVerified }])),
+    config: { plans: plans.version, customerFees: customerFees.version, services: services.version },
+  }, { "Cache-Control": "public, max-age=60" });
+}
+
+// ── HTTP: /MechanicSettings (Cognito) ───────────────────────────────────────
+async function settings(event, context, T, now) {
+  const caller = verifiedCaller(event, context);
+  if (!caller.ok) return reply(401, { error: caller.reason, detail: caller.detail });
+
+  const method = event.httpMethod;
+  const body = method === "POST" ? JSON.parse(event.body || "{}") : {};
+  const masterMechanicId = str(method === "GET" ? event.queryStringParameters?.masterMechanicId : body.masterMechanicId);
+  if (!masterMechanicId) return reply(400, { error: "masterMechanicId required" });
+  if (!(await activeMember(T, caller.userId, masterMechanicId))) return reply(403, { error: "not_a_member_of_this_shop" });
+
+  if (method === "GET") {
+    const p = await getProfile(T, caller.userId);
+    const { services } = await loadAll(ddb, T.config, ["services"]);
+    return reply(200, {
+      profile: profileView(p),
+      exists: !!p,
+      plan: await planFor(T, p || { mechanicUserId: caller.userId }, now),
+      capabilityCatalog: [...new Set(Object.values(services.value).map((s) => s.capability))].sort(),
+    });
+  }
+
+  const action = str(body.action, 40);
+  const eng = (await loadConfig(ddb, T.config, "engine")).value;
+
+  if (action === "update-settings") {
+    const { set, err } = validateSettings(body, eng);
+    if (err.length) return reply(400, { error: "invalid_settings", details: err });
+    if (set.locationConsent === false) set.lastLocation = null; // withdrawing consent erases the last ping
+    const p = await upsertProfile(T, caller, masterMechanicId, set, now);
+    return reply(200, { profile: profileView(p) });
+  }
+
+  if (action === "set-taking-jobs") {
+    const on = body.on === true;
+    const p0 = await getProfile(T, caller.userId);
+    if (on) {
+      const missing = [];
+      if (!p0?.homeBase) missing.push("homeBase");
+      if (!p0?.timeZone) missing.push("timeZone");
+      if (!p0?.weeklyHours || !Object.keys(p0.weeklyHours).length) missing.push("weeklyHours");
+      if (!Object.keys(p0?.capabilities || {}).length) missing.push("capabilities");
+      if (missing.length) return reply(409, { error: "finish_setup_first", missing });
+    }
+    // Off = no new requests or pushes, and location stops. Booked jobs stay.
+    const p = await upsertProfile(T, caller, masterMechanicId,
+      on ? { takingJobs: true } : { takingJobs: false, lastLocation: null }, now);
+    return reply(200, { profile: profileView(p) });
+  }
+
+  if (action === "update-location") {
+    const p0 = await getProfile(T, caller.userId);
+    if (!p0?.takingJobs) return reply(409, { error: "not_taking_jobs" });
+    if (!p0?.locationConsent) return reply(409, { error: "no_location_consent" });
+    const { lat, lng } = body;
+    if (typeof lat !== "number" || typeof lng !== "number" || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+      return reply(400, { error: "lat,lng required" });
+    }
+    await upsertProfile(T, caller, masterMechanicId,
+      { lastLocation: { lat, lng, at: new Date(now).toISOString() } }, now);
+    return reply(204, {});
+  }
+
+  if (action === "set-capabilities") {
+    // The mechanic CLAIMS capabilities. Verified/paused are staff-owned and untouched here.
+    const claimed = Array.isArray(body.claimed) ? body.claimed.map((x) => str(x, 40)).filter(Boolean) : null;
+    if (!claimed) return reply(400, { error: "claimed: [capability, ...]" });
+    const { services } = await loadAll(ddb, T.config, ["services"]);
+    const known = new Set(Object.values(services.value).map((s) => s.capability));
+    const unknown = claimed.filter((c) => !known.has(c));
+    if (unknown.length) return reply(400, { error: "unknown_capability", unknown });
+    const p0 = await getProfile(T, caller.userId);
+    const caps = { ...(p0?.capabilities || {}) };
+    for (const [k, v] of Object.entries(caps)) if (v.status === "claimed" && !claimed.includes(k)) delete caps[k];
+    for (const c of claimed) if (!caps[c]) caps[c] = { status: "claimed", since: new Date(now).toISOString() };
+    const p = await upsertProfile(T, caller, masterMechanicId, { capabilities: caps }, now);
+    return reply(200, { profile: profileView(p) });
+  }
+
+  if (action === "choose-plan") {
+    const plans = await loadConfig(ddb, T.config, "plans");
+    const tier = str(body.tier, 20);
+    if (!plans.value.tiers?.[tier]) return reply(400, { error: "unknown_tier", tiers: Object.keys(plans.value.tiers) });
+    const seats = tier === "shop" ? Math.max(1, Math.min(200, Number(body.seats) || 1)) : 1;
+    // Records the choice only. No card is charged here: billing is a later phase, and the
+    // launch offer never auto-charges when it ends.
+    const p = await upsertProfile(T, caller, masterMechanicId,
+      { plan: { tier, seats, chosenAt: new Date(now).toISOString(), configVersion: plans.version } }, now);
+    return reply(200, { profile: profileView(p), plan: await planFor(T, p, now) });
+  }
+
+  return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan"] });
+}
+
+// ── direct invoke ───────────────────────────────────────────────────────────
+async function runMatch(T, request, now) {
+  const cfg = await loadAll(ddb, T.config, ["engine", "services", "plans"]);
+  const ws = Date.parse(request?.windowStart), we = Date.parse(request?.windowEnd);
+  if (!(ws < we)) return { error: "bad_window" };
+
+  // Candidates: mechanics taking jobs and in good standing. A Scan is fine at today's
+  // size; add a geohash GSI before this table reaches the thousands.
+  const profiles = [];
+  let ExclusiveStartKey;
+  do {
+    const r = await ddb.send(new ScanCommand({
+      TableName: T.profile,
+      FilterExpression: "takingJobs = :t AND standing = :a",
+      ExpressionAttributeValues: { ":t": true, ":a": "active" },
+      ExclusiveStartKey,
+    }));
+    profiles.push(...(r.Items || []));
+    ExclusiveStartKey = r.LastEvaluatedKey;
+  } while (ExclusiveStartKey);
+
+  const from = new Date(Math.min(ws, now) - 7 * 86400000).toISOString();
+  const to = new Date(we + 86400000).toISOString();
+  const mStart = monthStartIso(now);
+  const candidates = await Promise.all(profiles.map(async (profile) => {
+    const jobs = await jobsBetween(T, profile.mechanicUserId, from < mStart ? from : mStart, to);
+    const monthKey = new Date(now).toISOString().slice(0, 7);
+    const thisMonth = jobs.filter((j) => j.startAt.slice(0, 7) === monthKey).length;
+    const last7 = jobs.filter((j) => Date.parse(j.startAt) >= now - 7 * 86400000 && Date.parse(j.startAt) <= now).length;
+    return {
+      profile, jobs,
+      busy: [], // external calendar busy times arrive with calendar sync (phase 4)
+      plan: effectivePlan(profile, cfg.plans, now, thisMonth),
+      jobsLast7Days: last7,
+    };
+  }));
+
+  const result = match(request, candidates, { engine: cfg.engine.value, services: cfg.services.value }, now,
+    { proTieBreaker: !!cfg.plans.value.proMatchTieBreaker });
+  return { ...result, config: { engine: cfg.engine.version, services: cfg.services.version, plans: cfg.plans.version }, candidatesConsidered: profiles.length };
+}
+
+async function staffSetCapability(T, b, now) {
+  const id = str(b.mechanicUserId), cap = str(b.capability, 40), by = str(b.by, 80);
+  if (!id || !cap || !by) return { error: "mechanicUserId, capability, by required" };
+  if (!["verified", "paused", "claimed", "removed"].includes(b.status)) return { error: "status: verified|paused|claimed|removed" };
+  const p = await getProfile(T, id);
+  if (!p) return { error: "no_profile" };
+  const caps = { ...(p.capabilities || {}) };
+  if (b.status === "removed") delete caps[cap];
+  else caps[cap] = { ...(caps[cap] || {}), status: b.status, by, note: str(b.note, 300) || null, since: new Date(now).toISOString() };
+  const audit = [...(p.capabilityAudit || []).slice(-49),
+    { capability: cap, status: b.status, by, note: str(b.note, 300) || null, at: new Date(now).toISOString() }];
+  await ddb.send(new UpdateCommand({
+    TableName: T.profile, Key: { mechanicUserId: id },
+    UpdateExpression: "SET capabilities = :c, capabilityAudit = :a, updatedAt = :n",
+    ExpressionAttributeValues: { ":c": caps, ":a": audit, ":n": new Date(now).toISOString() },
+  }));
+  return { ok: true, capabilities: caps };
+}
+
+async function direct(event, T, now) {
+  switch (event.action) {
+    case "match":
+      return runMatch(T, event.request, now);
+    case "config-get":
+      return event.version != null
+        ? (await getConfigVersion(ddb, T.config, event.key, event.version)) || { error: "not_found" }
+        : loadConfig(ddb, T.config, event.key, { fresh: true });
+    case "config-put": {
+      const errors = validateConfig(event.key, event.value);
+      if (errors.length) return { error: "invalid_config", errors };
+      if (!str(event.changedBy, 80)) return { error: "changedBy required" };
+      return putConfig(ddb, T.config, event.key, event.value,
+        { changedBy: str(event.changedBy, 80), note: str(event.note, 300), expectVersion: event.expectVersion });
+    }
+    case "config-seed": {
+      const out = {};
+      for (const k of CONFIG_KEYS) {
+        try { await loadConfig(ddb, T.config, k, { fresh: true }); out[k] = "exists, untouched"; }
+        catch (e) {
+          if (e.code !== "config_missing") throw e;
+          const r = await putConfig(ddb, T.config, k, DEFAULT_CONFIG[k], { changedBy: str(event.changedBy, 80) || "seed", note: "seed from defaults.mjs", expectVersion: 0 });
+          out[k] = `seeded v${r.version}`;
+        }
+      }
+      return out;
+    }
+    case "staff-set-capability":
+      return staffSetCapability(T, event, now);
+    default:
+      return { error: "unknown_action" };
+  }
+}
+
+export const handler = async (event, context) => {
+  const T = tables(context);
+  const now = Date.now();
+  try {
+    if (!event?.httpMethod) return await direct(event || {}, T, now); // IAM direct invoke
+    if (event.httpMethod === "OPTIONS") return reply(200, {});
+    const path = event.resource || event.path || "";
+    if (path.endsWith("/MechanicPlans") && event.httpMethod === "GET") return await publicPlans(T, now);
+    if (path.endsWith("/MechanicSettings")) return await settings(event, context, T, now);
+    return reply(404, { error: "not_found" });
+  } catch (e) {
+    if (e instanceof SyntaxError) return reply(400, { error: "invalid_json" });
+    console.error("CarsidoMechanicEngine", e);
+    if (!event?.httpMethod) return { error: e.code || "internal", message: e.message };
+    return reply(e.status || 500, { error: e.code || "internal" });
+  }
+};

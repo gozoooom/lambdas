@@ -259,6 +259,21 @@
         "VERIFICATION_UPLOADS_ENABLED": "UNSET on all aliases = 503. Financing is not live, so no ID is collected. Settle RETENTION before enabling \u2014 Object Lock cannot be added once objects exist."
       },
       "auth": "Behind CognitoMechanicAuthorizer (h7g4lqgvof). Claims are signature-verified by API Gateway; mechanicAuth.mjs binds the token issuer to the stage's pool."
+    },
+    {
+      "name": "CarsidoMechanicEngine",
+      "handler": "index.handler",
+      "runtime": "nodejs22.x",
+      "aliases": {
+        "Dev": "$LATEST",
+        "Staging": "not created yet (dev-first)",
+        "Prod": "not created yet (dev-first)"
+      },
+      "gateway": "h7g4lqgvof GET /MechanicPlans (public) + GET/POST /MechanicSettings (CognitoMechanicAuthorizer) via ${stageVariables.lambdaAlias}; deployed to the dev STAGE only. lib/wire-mechanic-engine-routes.sh",
+      "tables": "CarsidoMechanicConfig_{env} (append-only versions, PITR), CarsidoMechanicProfile_{env} (key = Cognito sub; GSI MasterMechanicIndex), CarsidoMechanicJob_{env} (GSI MechanicStartIndex, PITR). dev only so far: lib/create-mechanic-engine-tables.sh",
+      "config": "Plan prices, Starter job cap, per-job fee, launch offer, customer fee absorption, engine margins + ranking order, service catalog: ALL in CarsidoMechanicConfig_{env}, changed with lib/mechanic-config.sh (validated, versioned, no deploy). defaults.mjs is seed-only.",
+      "directInvoke": "match | config-get | config-put | config-seed | staff-set-capability (IAM only; no route)",
+      "purpose": "Mobile-mechanic phase 1: mechanic settings (book-directly vs confirm, open hours, Taking jobs, location only while on + consented, claimed capabilities), plan pricing from versioned config, matching engine v1 (capability-first hard filters, on-time check incl. next job, preferred mechanic, fixed explainable ranking). QUALIFIER-BASED tables. Unit tests: node --test functions/CarsidoMechanicEngine/test.mjs"
     }
   ]
 }

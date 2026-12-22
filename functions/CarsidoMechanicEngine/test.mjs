@@ -1,0 +1,230 @@
+// node --test functions/CarsidoMechanicEngine/test.mjs   (no deps; excluded from the deploy zip)
+import test from "node:test";
+import assert from "node:assert/strict";
+import { match, driveMinutes } from "./engine.mjs";
+import { effectivePlan, customerFeeLines } from "./plans.mjs";
+import { zonedToUtc } from "./tz.mjs";
+import { DEFAULT_CONFIG } from "./defaults.mjs";
+
+const config = { engine: DEFAULT_CONFIG.engine, services: DEFAULT_CONFIG.services };
+const TZ = "America/Los_Angeles";
+const at = (hhmm, date = "2027-01-12") => zonedToUtc(date, hhmm, TZ); // a Tuesday
+const iso = (t) => new Date(t).toISOString();
+const NOW = at("07:00");
+
+const SF = { lat: 37.7749, lng: -122.4194 };
+const OAK = { lat: 37.8044, lng: -122.2712 };
+const SJ = { lat: 37.3382, lng: -121.8863 };
+const CUST = { lat: 37.7599, lng: -122.4148 }; // Mission, SF
+
+const hours = { mon: [["08:00", "17:00"]], tue: [["08:00", "17:00"]], wed: [["08:00", "17:00"]] };
+const mech = (id, over = {}) => ({
+  profile: {
+    mechanicUserId: id, masterMechanicId: `m-${id}`, standing: "active", takingJobs: true,
+    timeZone: TZ, weeklyHours: hours, homeBase: SF, serviceRadiusMiles: 20, bookingMode: "instant",
+    capabilities: { basic_maintenance: { status: "claimed" }, brakes: { status: "verified" } },
+    ...over.profile,
+  },
+  jobs: over.jobs || [], busy: over.busy || [], plan: over.plan || { tier: "starter", atJobCap: false },
+  jobsLast7Days: over.jobsLast7Days ?? 0,
+});
+const req = (over = {}) => ({
+  serviceType: "oil_change", location: CUST,
+  windowStart: iso(at("10:00")), windowEnd: iso(at("12:00")), ...over,
+});
+
+test("timezone: 08:00 LA in January is 16:00Z", () => {
+  assert.equal(iso(at("08:00")), "2027-01-12T16:00:00.000Z");
+});
+
+test("drive estimate is sane: SF->Oakland 15-40 min", () => {
+  const d = driveMinutes(SF, OAK, config.engine.driveTime);
+  assert.ok(d >= 15 && d <= 40, String(d));
+});
+
+test("capability is the first, strictest filter: detailing-only cannot do an oil change", () => {
+  const r = match(req(), [mech("a", { profile: { capabilities: { detailing: { status: "verified" } } } })], config, NOW);
+  assert.equal(r.matches.length, 0);
+  assert.equal(r.rejected[0].reason, "missing_capability");
+});
+
+test("safety-critical work needs VERIFIED capability; claimed is rejected", () => {
+  const claimed = mech("a", { profile: { capabilities: { brakes: { status: "claimed" } } } });
+  const verified = mech("b");
+  const r = match(req({ serviceType: "brakes" }), [claimed, verified], config, NOW);
+  assert.deepEqual(r.matches.map((m) => m.mechanicUserId), ["b"]);
+  assert.equal(r.rejected.find((x) => x.mechanicUserId === "a").reason, "capability_not_verified");
+});
+
+test("paused capability, taking-jobs off, blocked pair, starter at cap, outside area", () => {
+  const r = match(req({ neverMatchMechanicIds: ["c"] }), [
+    mech("a", { profile: { capabilities: { basic_maintenance: { status: "paused" } } } }),
+    mech("b", { profile: { takingJobs: false } }),
+    mech("c"),
+    mech("d", { plan: { tier: "starter", atJobCap: true } }),
+    mech("e", { profile: { homeBase: SJ } }),
+  ], config, NOW);
+  const why = Object.fromEntries(r.rejected.map((x) => [x.mechanicUserId, x.reason]));
+  assert.deepEqual(why, {
+    a: "capability_paused", b: "not_taking_jobs", c: "never_match", d: "plan_job_cap", e: "outside_service_area",
+  });
+});
+
+test("on-time: a job ending too late to reach the window is rejected", () => {
+  const busyAllMorning = mech("a", { jobs: [{ jobId: "j1", startAt: iso(at("09:00")), endAt: iso(at("11:55")), location: OAK }] });
+  const r = match(req(), [busyAllMorning], config, NOW);
+  assert.equal(r.matches.length, 0);
+  assert.equal(r.rejected[0].stage, "on_time");
+});
+
+test("on-time: arrival is pushed after the previous job + gap + drive + margin", () => {
+  const m = mech("a", { jobs: [{ jobId: "j1", startAt: iso(at("09:00")), endAt: iso(at("10:00")), location: OAK }] });
+  const r = match(req(), [m], config, NOW);
+  assert.equal(r.matches.length, 1);
+  const arrive = Date.parse(r.matches[0].arrivalAt);
+  const min = at("10:00") + (15 + driveMinutes(OAK, CUST, config.engine.driveTime) + 10) * 60000;
+  assert.ok(arrive >= min, `${iso(arrive)} < ${iso(min)}`);
+  assert.equal(r.matches[0].origin, "previous_job");
+});
+
+test("on-time: never makes the NEXT customer late", () => {
+  // Next job at 11:00 in San Jose: a 45-min oil change at 10:00 in SF + drive cannot make it.
+  const m = mech("a", {
+    profile: { serviceRadiusMiles: 60 },
+    jobs: [{ jobId: "next", startAt: iso(at("11:00")), endAt: iso(at("12:00")), location: SJ }],
+  });
+  const r = match(req({ windowEnd: iso(at("10:30")) }), [m], config, NOW);
+  assert.equal(r.matches.length, 0);
+  assert.match(r.rejected[0].reason, /next_job_late|calendar_conflict/);
+});
+
+test("outside open hours and daily limit are respected", () => {
+  const evening = match(req({ windowStart: iso(at("18:00")), windowEnd: iso(at("19:00")) }), [mech("a")], config, NOW);
+  assert.equal(evening.rejected[0].reason, "outside_open_hours");
+  const full = mech("a", {
+    profile: { dailyJobLimit: 1 },
+    jobs: [{ jobId: "j", startAt: iso(at("08:00")), endAt: iso(at("08:30")), location: SF }],
+  });
+  assert.equal(match(req(), [full], config, NOW).rejected[0].reason, "daily_limit");
+});
+
+test("external calendar busy block blocks the slot", () => {
+  const m = mech("a", { busy: [{ startAt: iso(at("09:30")), endAt: iso(at("12:30")) }] });
+  const r = match(req(), [m], config, NOW);
+  assert.equal(r.matches.length, 0);
+});
+
+test("no location shared: matched from home base with the bigger margin", () => {
+  const r = match(req(), [mech("a", { profile: { locationConsent: false } })], config, NOW);
+  assert.equal(r.matches[0].origin, "home_base");
+});
+
+test("preferred mechanic goes first when on time, even if others rank higher", () => {
+  const near = mech("near");
+  const pref = mech("pref", { profile: { homeBase: OAK } });
+  const r = match(req({ preferredMechanicUserId: "pref" }), [near, pref], config, NOW);
+  assert.equal(r.matches[0].mechanicUserId, "pref");
+  assert.equal(r.preferred.available, true);
+});
+
+test("preferred mechanic unavailable: customer is offered wait vs someone now", () => {
+  const pref = mech("pref", { profile: { takingJobs: false } });
+  const r = match(req({ preferredMechanicUserId: "pref" }), [mech("other"), pref], config, NOW);
+  assert.equal(r.matches[0].mechanicUserId, "other");
+  assert.deepEqual(r.preferred.customerChoice, ["wait_for_preferred", "someone_now"]);
+});
+
+test("ranking: earlier arrival beats less driving; fair share breaks ties", () => {
+  const busyMorning = mech("late", { jobs: [{ jobId: "j", startAt: iso(at("09:00")), endAt: iso(at("10:30")), location: SF }] });
+  const a = mech("a", { jobsLast7Days: 9 });
+  const b = mech("b", { jobsLast7Days: 2 });
+  const r = match(req(), [busyMorning, a, b], config, NOW);
+  assert.deepEqual(r.matches.map((m) => m.mechanicUserId), ["b", "a", "late"]);
+});
+
+test("Pro is a tie-breaker only, never ahead of an earlier arrival", () => {
+  const pro = mech("pro", { plan: { tier: "pro" }, jobs: [{ jobId: "j", startAt: iso(at("09:00")), endAt: iso(at("10:30")), location: SF }] });
+  const starter = mech("starter");
+  const r = match(req(), [pro, starter], config, NOW, { proTieBreaker: true });
+  assert.equal(r.matches[0].mechanicUserId, "starter");
+  const tie = match(req(), [mech("s2"), mech("p2", { plan: { tier: "pro" } })], config, NOW, { proTieBreaker: true });
+  assert.equal(tie.matches[0].mechanicUserId, "p2");
+});
+
+test("config-driven: changing the ranking order changes the result (no code change)", () => {
+  const a = mech("a", { jobsLast7Days: 9, profile: { stats: { rating: 5 } } });
+  const b = mech("b", { jobsLast7Days: 0, profile: { stats: { rating: 4 } } });
+  const cfgFair = { ...config, engine: { ...config.engine, rankingOrder: ["fairShare", "rating"] } };
+  const cfgRating = { ...config, engine: { ...config.engine, rankingOrder: ["rating", "fairShare"] } };
+  assert.equal(match(req(), [a, b], cfgFair, NOW).matches[0].mechanicUserId, "b");
+  assert.equal(match(req(), [a, b], cfgRating, NOW).matches[0].mechanicUserId, "a");
+});
+
+// ── plans ──────────────────────────────────────────────────────────────────
+const plans = { value: DEFAULT_CONFIG.plans, version: 3 };
+const inOffer = Date.parse("2027-02-01T00:00:00Z");
+const afterOffer = Date.parse("2027-04-01T00:00:00Z");
+
+test("launch offer: Pro free until the fixed window end, for anyone who joined before it ends", () => {
+  const p = effectivePlan({ joinedAt: "2027-02-01T00:00:00Z" }, plans, inOffer, 30);
+  assert.equal(p.tier, "pro");
+  assert.equal(p.monthlyUsd, 0);
+  assert.equal(p.launchOffer.freeUntil, "2027-03-05T00:00:00Z");
+  assert.equal(p.atJobCap, false);
+  assert.deepEqual(p.config, { key: "plans", version: 3 });
+});
+
+test("after the offer: no auto-charge, falls back to Starter with the configured cap + fee", () => {
+  const p = effectivePlan({ joinedAt: "2027-01-06T00:00:00Z" }, plans, afterOffer, 10);
+  assert.equal(p.tier, "starter");
+  assert.equal(p.jobsRemaining, 0);
+  assert.equal(p.atJobCap, true);
+  assert.equal(p.perJobFeeUsd, DEFAULT_CONFIG.plans.tiers.starter.perJobFeeUsd);
+});
+
+test("prices come from config: editing the config changes the plan, no deploy", () => {
+  const edited = structuredClone(DEFAULT_CONFIG.plans);
+  edited.tiers.starter.jobCapPerMonth = 25;
+  edited.tiers.starter.perJobFeeUsd = 3.5;
+  const p = effectivePlan({}, { value: edited, version: 4 }, afterOffer, 10);
+  assert.equal(p.jobsRemaining, 15);
+  assert.equal(p.perJobFeeUsd, 3.5);
+  assert.equal(p.config.version, 4);
+});
+
+test("shop tier is priced per seat", () => {
+  const p = effectivePlan({ plan: { tier: "shop", seats: 3 } }, plans, afterOffer, 0);
+  assert.equal(p.monthlyUsd, 3 * DEFAULT_CONFIG.plans.tiers.shop.perSeatMonthlyUsd);
+});
+
+test("customer fees: always shown; card + booking absorbed in window; tax never by default", () => {
+  const fees = { value: DEFAULT_CONFIG.customerFees, version: 1 };
+  const r = customerFeeLines(100, 8.5, fees, inOffer);
+  const by = Object.fromEntries(r.lines.map((l) => [l.kind, l]));
+  assert.equal(by.tax.absorbedByCarsido, false);
+  assert.equal(by.card_fee.absorbedByCarsido, true);
+  assert.equal(by.booking_fee.absorbedByCarsido, true);
+  assert.equal(r.customerPaysUsd, 108.5);
+  const later = customerFeeLines(100, 8.5, fees, afterOffer);
+  assert.ok(later.customerPaysUsd > 108.5);
+});
+
+// ── config validation ─────────────────────────────────────────────────────
+import { validateConfig } from "./validate.mjs";
+
+test("every default config key validates", () => {
+  for (const [k, v] of Object.entries(DEFAULT_CONFIG)) assert.deepEqual(validateConfig(k, v), [], k);
+});
+
+test("a bad price, unknown rank key or missing 'up to' is refused, not published", () => {
+  const p = structuredClone(DEFAULT_CONFIG.plans);
+  p.tiers.starter.perJobFeeUsd = -5;
+  p.tiers.starter.jobCapPerMonth = 2.5;
+  p.launchOffer.copy = "2 months free";
+  const errs = validateConfig("plans", p);
+  assert.equal(errs.length, 3, errs.join("; "));
+  const e = structuredClone(DEFAULT_CONFIG.engine);
+  e.rankingOrder = ["rating", "vibes"];
+  assert.equal(validateConfig("engine", e).length, 1);
+  assert.deepEqual(validateConfig("nope", {}), ['unknown config key "nope"']);
+});

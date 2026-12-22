@@ -521,7 +521,7 @@ async function mechanicJobs(event, context, T, now) {
   return reply(http, rest);
 }
 
-async function direct(event, T, now) {
+async function direct(event, T, now, context) {
   switch (event.action) {
     case "match":
       return runMatch(T, event.request, now);
@@ -552,7 +552,8 @@ async function direct(event, T, now) {
     case "sweep-offers":
       return withFlush(dispatcherFor(T), (d) => d.sweep(now));
     case "sync-calendars":
-      return calendarsFor(T).sweep(now, async (id) => (await getProfile(T, id))?.timeZone);
+      return calendarsFor(T).sweep(now, async (id) => (await getProfile(T, id))?.timeZone,
+        () => (context?.getRemainingTimeInMillis ? context.getRemainingTimeInMillis() : Infinity));
     case "config-get":
       return event.version != null
         ? (await getConfigVersion(ddb, T.config, event.key, event.version)) || { error: "not_found" }
@@ -587,7 +588,7 @@ export const handler = async (event, context) => {
   const T = tables(context);
   const now = Date.now();
   try {
-    if (!event?.httpMethod) return await direct(event || {}, T, now); // IAM direct invoke
+    if (!event?.httpMethod) return await direct(event || {}, T, now, context); // IAM direct invoke
     if (event.httpMethod === "OPTIONS") return reply(200, {});
     const path = event.resource || event.path || "";
     if (path.endsWith("/MechanicPlans") && event.httpMethod === "GET") return await publicPlans(T, now);

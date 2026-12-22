@@ -58,6 +58,18 @@ ALLOW_PREFIX = [
 # var so promote.sh can manage it; until then, code drift here is expected.
 ALLOW_CODE_HARDCODED = {"ZoooomGetShowcaseVehicleDetail", "ZoooomMarketplaceFilters"}
 
+# Single env KEYS that are intentionally absent on some envs because the feature they
+# switch on is dev-only. Exempts that one key, not the function. Remove the entry when
+# the feature is promoted (then the key MUST exist on every env).
+ALLOW_ENV_KEY = {
+    # Typed-in service records earn only with a checked receipt: dev-only (decision 2026-12-13).
+    # Unset = the receipt check is off, which is the intended staging/prod behavior.
+    ("ZoooomRewardHandler", "RECEIPT_VERIFY_FN"),
+    # Card payments are dev-only; staging/prod are wire-only (decision). The value is a
+    # TEST-mode Stripe payment-method configuration, so it must never be set on prod (live mode).
+    ("ZoooomStripeOps", "STRIPE_PMC_CARD_ONLY"),
+}
+
 def allowed(fn, dim):
     if fn in ALLOW_CODE_HARDCODED and dim == "code":
         return True
@@ -105,7 +117,7 @@ for fn in names:
     keys = {e: set(c[e]["env"]) for e in ENVS}
     allk = set().union(*keys.values())
     missing = {k: [e for e in ENVS if k not in keys[e]] for k in allk}
-    missing = {k: v for k, v in missing.items() if v}
+    missing = {k: v for k, v in missing.items() if v and (fn, k) not in ALLOW_ENV_KEY}
     if missing and not allowed(fn, "env"):
         for k, envs in sorted(missing.items()):
             fails.append((fn, "env-key", f"'{k}' missing on {','.join(envs)}"))

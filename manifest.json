@@ -278,7 +278,8 @@
       "booking": "Instant mechanic = job now; confirm = offer expiring after engine.confirmTimeoutMinutes, then next mechanic (max engine.maxOfferRounds). Every booking is ONE TransactWrite (profile bookingSeq + job put + request flip) so a slot can't be double-booked; accept re-runs the on-time check. Mechanic cancel = strike + automatic customer re-dispatch. Notifications are a log stub (notify()).",
       "push": "Expo push service (user's choice Dec 21 2026): /MechanicSettings register-device/unregister-device store Expo tokens on the profile (max 5). dispatch notify() queues mechanic pushes; flush() sends them AFTER the action is saved, 3s budget, never fails a booking. Lock-screen text = service + time only (no address/name). DeviceNotRegistered tokens auto-removed.",
       "ratings": "Customer rates mechanic + work, mechanic rates customer (/MechanicJobs rate-customer). Blind until both or ratings.revealAfterDays. On reveal: <= neverMatchAtOrBelow from either side blocks the pair; 5+5 sets the customer's preferred mechanic; stars feed statRatingSum/Count. Stats counters (ADD) feed ranking via deriveStats: statArrivals/statOnTime, statOffers/statReplies, statCompleted, statSvc_<service>.",
-      "calendar": "v1 iCal: import busy times from Google/Apple/Outlook private iCal links (host allowlist, manual redirects re-checked, 6s timeout, 2MB cap, last good busy kept on failure); export Carsido jobs as a subscribe feed (/MechanicCalendar?m=&t=, token rotatable, no customer id)."
+      "calendar": "v1 iCal: import busy times from Google/Apple/Outlook private iCal links (host allowlist, manual redirects re-checked, 6s timeout, 2MB cap, last good busy kept on failure); export Carsido jobs as a subscribe feed (/MechanicCalendar?m=&t=, token rotatable, no customer id).",
+      "timeout": "60s (calendar sweep stops starting batches with <14s left; the rest go first next run)"
     }
   ]
 }

@@ -522,7 +522,7 @@ test("calendars: a failing sync keeps the last busy times (never suddenly 'free'
   await cals.add({ mechanicUserId: "m1", timeZone: TZ }, "https://calendar.google.com/a.ics", "", now);
   up = false;
   const s = await cals.sweep(now + 20 * 60000, async () => TZ);
-  assert.deepEqual(s, { due: 1, ok: 0, failed: 1 });
+  assert.deepEqual(s, { due: 1, ok: 0, failed: 1, deferred: 0 });
   const [c] = await cals.list("m1");
   assert.equal(c.lastError, "http_503");
   assert.equal(c.busy.length, 1);
@@ -541,4 +541,19 @@ test("calendar feed token: created once, rotates, checked in constant time", asy
   assert.equal(await cals.checkFeedToken("m1", a), false, "old link stops working");
   assert.equal(await cals.checkFeedToken("nobody", b), false);
   assert.equal(await cals.checkFeedToken("m1", "short"), false);
+});
+
+test("calendar sweep stops starting batches when time runs low; the rest stay due", async () => {
+  const { ddb, cmd } = fakeDdb();
+  const T = { calendar: "CarsidoMechanicCalendar_t3", profile: "CarsidoMechanicProfile_t3" };
+  const cals = makeCalendars({ ddb, T, cmd, fetchImpl: async () => res(200, GOOD) });
+  const now = Date.parse("2027-01-10T00:00:00Z");
+  for (let i = 0; i < 12; i++) await cals.add({ mechanicUserId: `m${i}`, timeZone: TZ }, `https://calendar.google.com/c${i}.ics`, "", now);
+  let left = 60000;
+  const r = await cals.sweep(now + 20 * 60000, async () => TZ, () => (left -= 20000));
+  assert.equal(r.due, 12);
+  assert.equal(r.ok, 10);
+  assert.equal(r.deferred, 2);
+  const r2 = await cals.sweep(now + 21 * 60000, async () => TZ);
+  assert.equal(r2.due, 2, "only the deferred ones are still due");
 });

@@ -178,8 +178,13 @@ export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch }) {
     return { calendars: (await list(profile.mechanicUserId)).map(calendarView) };
   }
 
-  /** EventBridge every 15 min: everything older than ~14 min, five at a time. */
-  async function sweep(now, getProfileTz) {
+  /**
+   * EventBridge every 15 min: everything older than ~14 min, five at a time, oldest first.
+   * Stops starting new batches when `msLeft()` gets low; whatever is left is still due
+   * and goes first on the next run, so a big backlog drains across runs instead of
+   * timing the Lambda out halfway through a batch.
+   */
+  async function sweep(now, getProfileTz, msLeft = () => Infinity) {
     const due = [];
     let ExclusiveStartKey;
     do {
@@ -188,16 +193,18 @@ export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch }) {
       for (const c of r.Items || []) if (!c.lastSyncAt || now - Date.parse(c.lastSyncAt) >= (SYNC_EVERY_MINUTES - 1) * MIN) due.push(c);
       ExclusiveStartKey = r.LastEvaluatedKey;
     } while (ExclusiveStartKey);
+    due.sort((a, b) => (a.lastSyncAt || "").localeCompare(b.lastSyncAt || ""));
     const tzCache = new Map();
-    let ok = 0, failed = 0;
+    let ok = 0, failed = 0, deferred = 0;
     for (let i = 0; i < due.length; i += 5) {
+      if (msLeft() < FETCH_TIMEOUT_MS * 2 + 2000) { deferred = due.length - i; break; }
       const res = await Promise.all(due.slice(i, i + 5).map(async (c) => {
         if (!tzCache.has(c.mechanicUserId)) tzCache.set(c.mechanicUserId, (await getProfileTz(c.mechanicUserId)) || "America/Los_Angeles");
         return syncOne(c, tzCache.get(c.mechanicUserId), now);
       }));
       for (const r of res) r.error ? failed++ : ok++;
     }
-    return { due: due.length, ok, failed };
+    return { due: due.length, ok, failed, deferred };
   }
 
   // ── export feed token ──

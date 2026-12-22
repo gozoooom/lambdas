@@ -23,6 +23,9 @@
 #                                 GSI MechanicIndex (mechanicUserId, completedAt). PITR on.
 #   CarsidoMechanicCustomer_{env} customerUserId (HASH): never-match set, preferred mechanic,
 #                                 hist_<mechanicUserId> counters. PITR on.
+#   CarsidoMechanicCalendar_{env} mechanicUserId (HASH) + calendarId (RANGE): pasted private iCal
+#                                 addresses (secret, never sent back to the app) + busy start/end
+#                                 times only. Re-readable from the source, so no PITR.
 set -euo pipefail
 REGION="${AWS_REGION:-us-west-2}"
 ENVS=("$@"); [ ${#ENVS[@]} -eq 0 ] && ENVS=(dev)
@@ -94,6 +97,15 @@ for ENV in "${ENVS[@]}"; do
     aws dynamodb create-table --region "$REGION" --table-name "$T" \
       --attribute-definitions AttributeName=customerUserId,AttributeType=S \
       --key-schema AttributeName=customerUserId,KeyType=HASH \
+      --billing-mode PAY_PER_REQUEST --tags $(tag "$ENV") \
+      --query 'TableDescription.TableStatus' --output text
+  fi
+
+  T="CarsidoMechanicCalendar_${ENV}"
+  if exists "$T"; then echo "✓ $T exists"; else
+    aws dynamodb create-table --region "$REGION" --table-name "$T" \
+      --attribute-definitions AttributeName=mechanicUserId,AttributeType=S AttributeName=calendarId,AttributeType=S \
+      --key-schema AttributeName=mechanicUserId,KeyType=HASH AttributeName=calendarId,KeyType=RANGE \
       --billing-mode PAY_PER_REQUEST --tags $(tag "$ENV") \
       --query 'TableDescription.TableStatus' --output text
   fi

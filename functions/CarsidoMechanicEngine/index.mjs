@@ -8,6 +8,10 @@
  *   GET  /MechanicSettings?masterMechanicId= COGNITO. The caller's profile + effective plan.
  *   POST /MechanicSettings {action, masterMechanicId, ...}  COGNITO.
  *        update-settings | set-taking-jobs | update-location | set-capabilities | choose-plan
+ *        | register-device | unregister-device
+ *        | add-calendar | remove-calendar | sync-calendars | calendar-feed-link {rotate?}
+ *   GET  /MechanicCalendar?m=&t=             PUBLIC, token-checked. The mechanic's Carsido jobs as an
+ *                                            iCal feed their own calendar app subscribes to.
  *   GET  /MechanicJobs?masterMechanicId=&from=&to=   COGNITO. My open offers + my jobs.
  *   POST /MechanicJobs {action, masterMechanicId, ...}  COGNITO.
  *        accept-offer | decline-offer | job-status | cancel-job
@@ -19,6 +23,7 @@
  *   {action:"customer-cancel", requestId, customerUserId}
  *   {action:"get-request", requestId}
  *   {action:"sweep-offers"}                            EventBridge, every minute
+ *   {action:"sync-calendars"}                          EventBridge, every 15 minutes
  *   {action:"config-get", key, version?}               read a config key
  *   {action:"config-put", key, value, changedBy, note, expectVersion}   new validated version
  *   {action:"config-seed"}                             write defaults.mjs for keys that do not exist yet
@@ -38,8 +43,10 @@
  */
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
-  DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand,
+  DynamoDBDocumentClient, DeleteCommand, GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
+import { makeCalendars, calendarView } from "./calendarStore.mjs";
+import { jobsToIcs } from "./ics.mjs";
 import { verifiedCaller, envFromContext } from "./mechanicAuth.mjs";
 import { loadConfig, loadAll, putConfig, validateConfig, getConfigVersion } from "./config.mjs";
 import { effectivePlan } from "./plans.mjs";
@@ -66,6 +73,7 @@ const tables = (context) => {
     request: `CarsidoMechanicRequest${s}`,
     rating: `CarsidoMechanicRating${s}`,
     customer: `CarsidoMechanicCustomer${s}`,
+    calendar: `CarsidoMechanicCalendar${s}`,
     userShop: `ZoooomMechanicUserShop${s}`,
   };
 };
@@ -81,6 +89,18 @@ const str = (v, max = 120) => (typeof v === "string" ? v.slice(0, max).trim() : 
 
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+const calendarsFor = (T) => makeCalendars({ ddb, T,
+  cmd: { GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand, DeleteCommand } });
+
+/** The subscribe link for this gateway + stage. webcal:// opens "Subscribe" on iPhone and Mac. */
+function feedLinks(event, mechanicUserId, token) {
+  const host = event.requestContext?.domainName || "h7g4lqgvof.execute-api.us-west-2.amazonaws.com";
+  const stage = event.requestContext?.stage;
+  const path = `${host.includes("execute-api") && stage ? `/${stage}` : ""}/MechanicCalendar`;
+  const q = `?m=${encodeURIComponent(mechanicUserId)}&t=${encodeURIComponent(token)}`;
+  return { https: `https://${host}${path}${q}`, webcal: `webcal://${host}${path}${q}` };
+}
 
 // ── shop membership ─────────────────────────────────────────────────────────
 async function activeMember(T, userId, masterMechanicId) {
@@ -248,6 +268,8 @@ async function settings(event, context, T, now) {
       exists: !!p,
       plan: await planFor(T, p || { mechanicUserId: caller.userId }, now),
       capabilityCatalog: [...new Set(Object.values(services.value).map((s) => s.capability))].sort(),
+      calendars: p ? (await calendarsFor(T).list(caller.userId)).map(calendarView) : [],
+      calendarFeed: p?.calendarFeedToken ? feedLinks(event, caller.userId, p.calendarFeedToken) : null,
     });
   }
 
@@ -343,7 +365,42 @@ async function settings(event, context, T, now) {
     return reply(200, { profile: profileView(p), plan: await planFor(T, p, now) });
   }
 
-  return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan", "register-device", "unregister-device"] });
+  if (["add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link"].includes(action)) {
+    const p0 = await getProfile(T, caller.userId);
+    if (!p0) return reply(409, { error: "finish_setup_first" });
+    const cals = calendarsFor(T);
+    let r;
+    if (action === "add-calendar") r = await cals.add(p0, str(body.url, 2000), str(body.label, 40), now);
+    else if (action === "remove-calendar") r = await cals.remove(caller.userId, str(body.calendarId, 80));
+    else if (action === "sync-calendars") r = await cals.syncMine(p0, now);
+    else r = { calendarFeed: feedLinks(event, caller.userId, await cals.feedToken(caller.userId, { rotate: body.rotate === true }, now)) };
+    const { http = 200, ...rest } = r;
+    return reply(http, rest);
+  }
+
+  return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan", "register-device", "unregister-device", "add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link"] });
+}
+
+// ── HTTP: /MechanicCalendar (public, token-checked) ─────────────────────────
+async function calendarFeed(event, T, now) {
+  const q = event.queryStringParameters || {};
+  const id = str(q.m, 80), token = str(q.t, 80);
+  // Same answer for "no such mechanic" and "wrong token": nothing to probe.
+  if (!(await calendarsFor(T).checkFeedToken(id, token))) return { statusCode: 404, headers: { "Content-Type": "text/plain" }, body: "Not found" };
+  const from = new Date(now - 30 * 86400000).toISOString(), to = new Date(now + 90 * 86400000).toISOString();
+  const jobs = [];
+  let ExclusiveStartKey;
+  do {
+    const r = await ddb.send(new QueryCommand({ TableName: T.job, IndexName: "MechanicStartIndex",
+      KeyConditionExpression: "mechanicUserId = :m AND startAt BETWEEN :a AND :b",
+      ExpressionAttributeValues: { ":m": id, ":a": from, ":b": to }, ExclusiveStartKey }));
+    jobs.push(...(r.Items || []));
+    ExclusiveStartKey = r.LastEvaluatedKey;
+  } while (ExclusiveStartKey);
+  const { services } = await loadAll(ddb, T.config, ["services"]);
+  const labels = Object.fromEntries(Object.entries(services.value).map(([k, v]) => [k, v.label]));
+  return { statusCode: 200, body: jobsToIcs(jobs, labels, { now }),
+    headers: { "Content-Type": "text/calendar; charset=utf-8", "Cache-Control": "private, max-age=300", "Content-Disposition": 'inline; filename="carsido-jobs.ics"' } };
 }
 
 // ── direct invoke ───────────────────────────────────────────────────────────
@@ -377,7 +434,7 @@ async function runMatch(T, request, now, onlyProfile = null) {
     const last7 = jobs.filter((j) => Date.parse(j.startAt) >= now - 7 * 86400000 && Date.parse(j.startAt) <= now).length;
     return {
       profile: { ...profile, stats: deriveStats(profile) }, jobs,
-      busy: [], // external calendar busy times arrive with calendar sync (phase 4)
+      busy: await calendarsFor(T).busyFor(profile.mechanicUserId, Date.parse(from), Date.parse(to)),
       plan: effectivePlan(profile, cfg.plans, now, thisMonth),
       jobsLast7Days: last7,
     };
@@ -494,6 +551,8 @@ async function direct(event, T, now) {
     }
     case "sweep-offers":
       return withFlush(dispatcherFor(T), (d) => d.sweep(now));
+    case "sync-calendars":
+      return calendarsFor(T).sweep(now, async (id) => (await getProfile(T, id))?.timeZone);
     case "config-get":
       return event.version != null
         ? (await getConfigVersion(ddb, T.config, event.key, event.version)) || { error: "not_found" }
@@ -532,6 +591,7 @@ export const handler = async (event, context) => {
     if (event.httpMethod === "OPTIONS") return reply(200, {});
     const path = event.resource || event.path || "";
     if (path.endsWith("/MechanicPlans") && event.httpMethod === "GET") return await publicPlans(T, now);
+    if (path.endsWith("/MechanicCalendar") && event.httpMethod === "GET") return await calendarFeed(event, T, now);
     if (path.endsWith("/MechanicSettings")) return await settings(event, context, T, now);
     if (path.endsWith("/MechanicJobs")) return await mechanicJobs(event, context, T, now);
     return reply(404, { error: "not_found" });

@@ -2,7 +2,7 @@
 #
 # wire-mechanic-engine-routes.sh [stage...]   (default: dev)
 #
-# /MechanicPlans (public GET), /MechanicSettings + /MechanicJobs (Cognito GET+POST) on the
+# /MechanicPlans + /MechanicCalendar (public GET; the feed checks its own token), /MechanicSettings + /MechanicJobs (Cognito GET+POST) on the
 # mechanic gateway h7g4lqgvof -> CarsidoMechanicEngine:${stageVariables.lambdaAlias}.
 # Idempotent. Deploys ONLY the stages named (default dev), so staging/prod keep
 # their current route set until the engine is promoted there.
@@ -59,6 +59,8 @@ options() {
 
 echo "── /MechanicPlans (public) ──"
 RID=$(ensure_resource MechanicPlans); method "$RID" GET NONE; options "$RID" "GET,OPTIONS"
+echo "── /MechanicCalendar (public; the lambda checks the feed token) ──"
+RID=$(ensure_resource MechanicCalendar); method "$RID" GET NONE; options "$RID" "GET,OPTIONS"
 echo "── /MechanicSettings (Cognito) ──"
 RID=$(ensure_resource MechanicSettings); method "$RID" GET COGNITO; method "$RID" POST COGNITO; options "$RID" "GET,POST,OPTIONS"
 echo "── /MechanicJobs (Cognito) ──"

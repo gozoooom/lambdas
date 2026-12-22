@@ -371,3 +371,174 @@ test("real stats change the ranking: a proven on-time mechanic beats a late one 
   const good = mech("good", { profile: { stats: { onTimeRate: 1 } } });
   assert.equal(match(req(), [late, good], config, NOW).matches[0].mechanicUserId, "good");
 });
+
+// ── calendar (ics) ────────────────────────────────────────────────────────
+import { busyFromIcs, jobsToIcs, normalizeIcsUrl, expandRRule } from "./ics.mjs";
+
+const ICS = (body) => `BEGIN:VCALENDAR\r\nVERSION:2.0\r\n${body}\r\nEND:VCALENDAR\r\n`;
+const ev = (lines) => `BEGIN:VEVENT\r\n${lines.join("\r\n")}\r\nEND:VEVENT`;
+const FROM = Date.parse("2027-01-11T08:00:00Z"); // Mon 00:00 LA
+const TO = FROM + 7 * 86400000;
+const la = (date, hhmm) => zonedToUtc(date, hhmm, TZ);
+
+test("ics: TZID and UTC times, folded lines, transparent/cancelled ignored, nothing personal kept", () => {
+  const text = ICS([
+    ev(["UID:1", "SUMMARY:Dentist (private)", "DTSTART;TZID=America/Los_Angeles:20270112T090000", "DTEND;TZID=America/Los_Angeles:20270112T100000"]),
+    ev(["UID:2", "DTSTART:20270113T200000Z", "DTEND:20270113T210000Z", "LOCATION:Somewhere secret"]),
+    ev(["UID:3", "DTSTART:20270114T200000Z", "DTEND:20270114T210000Z", "TRANSP:TRANSPARENT"]),
+    ev(["UID:4", "DTSTART:20270115T200000Z", "DTEND:20270115T210000Z", "STATUS:CANCELLED"]),
+    "BEGIN:VEVENT\r\nUID:5\r\nDTSTART:20270116T2000\r\n 00Z\r\nDURATION:PT30M\r\nEND:VEVENT",
+  ].join("\r\n"));
+  const b = busyFromIcs(text, FROM, TO, TZ);
+  assert.deepEqual(b.map((x) => iso(x.s)), [iso(la("2027-01-12", "09:00")), "2027-01-13T20:00:00.000Z", "2027-01-16T20:00:00.000Z"]);
+  assert.equal(b[2].e - b[2].s, 30 * 60000);
+  assert.ok(!JSON.stringify(b).includes("Dentist") && !JSON.stringify(b).includes("secret"));
+});
+
+test("ics: all-day event blocks the whole local day", () => {
+  const b = busyFromIcs(ICS(ev(["UID:a", "DTSTART;VALUE=DATE:20270112", "DTEND;VALUE=DATE:20270113"])), FROM, TO, TZ);
+  assert.equal(iso(b[0].s), iso(la("2027-01-12", "00:00")));
+  assert.equal(b[0].e - b[0].s, 86400000);
+});
+
+test("ics: weekly BYDAY with EXDATE and a moved single instance (RECURRENCE-ID)", () => {
+  const text = ICS([
+    ev(["UID:gym", "DTSTART;TZID=America/Los_Angeles:20270104T070000", "DTEND;TZID=America/Los_Angeles:20270104T080000",
+        "RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR", "EXDATE;TZID=America/Los_Angeles:20270113T070000"]),
+    ev(["UID:gym", "RECURRENCE-ID;TZID=America/Los_Angeles:20270115T070000",
+        "DTSTART;TZID=America/Los_Angeles:20270115T180000", "DTEND;TZID=America/Los_Angeles:20270115T190000"]),
+  ].join("\r\n"));
+  const starts = busyFromIcs(text, FROM, TO, TZ).map((x) => iso(x.s));
+  assert.deepEqual(starts, [iso(la("2027-01-11", "07:00")), iso(la("2027-01-15", "18:00"))]);
+});
+
+test("ics: recurrence keeps wall-clock time across DST, honors COUNT and UNTIL", () => {
+  const start = la("2027-03-12", "09:00"); // Friday before DST (Mar 14)
+  const t = expandRRule("FREQ=DAILY;COUNT=4", start, TZ, start, start + 10 * 86400000);
+  assert.equal(t.length, 4);
+  assert.equal(iso(t[3]), iso(la("2027-03-15", "09:00")));
+  assert.equal(expandRRule("FREQ=DAILY;UNTIL=20270313T235959Z", start, TZ, start, start + 10 * 86400000).length, 2);
+});
+
+test("ics: busy blocks feed the engine and block that slot", () => {
+  const busy = busyFromIcs(ICS(ev(["UID:x", "DTSTART;TZID=America/Los_Angeles:20270112T093000", "DTEND;TZID=America/Los_Angeles:20270112T123000"])), FROM, TO, TZ);
+  const m = mech("a", { busy: busy.map((b) => ({ startAt: iso(b.s), endAt: iso(b.e) })) });
+  assert.equal(match(req(), [m], config, NOW).matches.length, 0);
+});
+
+test("ics: job feed has service, time, address; never the customer", () => {
+  const out = jobsToIcs([{ jobId: "j1", serviceType: "brakes", startAt: "2027-01-12T18:00:00Z", endAt: "2027-01-12T19:30:00Z",
+    windowStart: "2027-01-12T18:00:00Z", windowEnd: "2027-01-12T20:00:00Z", addressLabel: "Valencia St, SF", status: "booked", customerUserId: "cust-secret" }],
+    { brakes: "Brakes" }, { now: 0 });
+  assert.match(out, /SUMMARY:Carsido: Brakes/);
+  assert.match(out, /DTSTART:20270112T180000Z/);
+  assert.match(out, /LOCATION:Valencia St\\, SF/);
+  assert.ok(!out.includes("cust-secret"));
+  assert.equal(busyFromIcs(out, Date.parse("2027-01-12T00:00:00Z"), Date.parse("2027-01-13T00:00:00Z"), TZ).length, 1, "round-trips through our own reader");
+});
+
+test("ics url: only calendar providers, https, no credentials (no SSRF)", () => {
+  assert.equal(normalizeIcsUrl("webcal://p42-caldav.icloud.com/published/2/abc").provider, "apple");
+  assert.equal(normalizeIcsUrl("https://calendar.google.com/calendar/ical/x%40gmail.com/private-abc/basic.ics").provider, "google");
+  assert.equal(normalizeIcsUrl("https://outlook.office365.com/owa/calendar/x/y/calendar.ics").provider, "microsoft");
+  assert.equal(normalizeIcsUrl("http://calendar.google.com/x.ics").error, "https_only");
+  assert.equal(normalizeIcsUrl("https://169.254.169.254/latest/meta-data").error, "unsupported_provider");
+  assert.equal(normalizeIcsUrl("https://calendar.google.com.evil.com/x.ics").error, "unsupported_provider");
+  assert.equal(normalizeIcsUrl("https://u:p@calendar.google.com/x.ics").error, "not_allowed");
+});
+
+// ── calendar store (fake ddb + fake fetch) ────────────────────────────────
+import { fetchIcs, makeCalendars, calendarView } from "./calendarStore.mjs";
+
+const res = (status, body = "", headers = {}) => ({ status, ok: status >= 200 && status < 300,
+  headers: { get: (k) => headers[k.toLowerCase()] ?? null }, text: async () => body });
+const GOOD = ICS(ev(["UID:z", "DTSTART:20270112T200000Z", "DTEND:20270112T210000Z"]));
+
+test("fetchIcs: follows allowed redirects only, caps size, requires a calendar", async () => {
+  const hops = [];
+  const f = async (u) => { hops.push(u); return u.includes("p01-") ? res(302, "", { location: "https://p42-caldav.icloud.com/x" }) : res(200, GOOD); };
+  assert.ok((await fetchIcs("https://p01-caldav.icloud.com/a", f)).text);
+  assert.deepEqual(hops, ["https://p01-caldav.icloud.com/a", "https://p42-caldav.icloud.com/x"]);
+  const evil = async () => res(302, "", { location: "http://169.254.169.254/latest" });
+  assert.equal((await fetchIcs("https://calendar.google.com/a.ics", evil)).error, "redirect_not_allowed");
+  assert.equal((await fetchIcs("https://calendar.google.com/a.ics", async () => res(200, "<html>login</html>"))).error, "not_a_calendar");
+  assert.equal((await fetchIcs("https://calendar.google.com/a.ics", async () => res(200, "x", { "content-length": "99999999" }))).error, "too_large");
+  assert.equal((await fetchIcs("https://calendar.google.com/a.ics", async () => res(404))).error, "not_found");
+});
+
+function fakeDdb() {
+  const tables = {};
+  const t = (n) => (tables[n] ||= new Map());
+  const k = (key) => JSON.stringify(key);
+  class C { constructor(input) { this.input = input; this.kind = this.constructor.name; } }
+  const cmd = { GetCommand: class GetCommand extends C {}, PutCommand: class PutCommand extends C {}, QueryCommand: class QueryCommand extends C {},
+    ScanCommand: class ScanCommand extends C {}, UpdateCommand: class UpdateCommand extends C {}, DeleteCommand: class DeleteCommand extends C {} };
+  const ddb = { send: async (c) => {
+    const i = c.input, m = t(i.TableName);
+    if (c.kind === "GetCommand") return { Item: m.get(k(i.Key)) };
+    if (c.kind === "PutCommand") { const key = i.TableName.includes("Calendar") ? { mechanicUserId: i.Item.mechanicUserId, calendarId: i.Item.calendarId } : { mechanicUserId: i.Item.mechanicUserId }; m.set(k(key), i.Item); return {}; }
+    if (c.kind === "QueryCommand") return { Items: [...m.values()].filter((x) => x.mechanicUserId === i.ExpressionAttributeValues[":m"]) };
+    if (c.kind === "ScanCommand") return { Items: [...m.values()] };
+    if (c.kind === "DeleteCommand") { const old = m.get(k(i.Key)); m.delete(k(i.Key)); return { Attributes: old }; }
+    if (c.kind === "UpdateCommand") {
+      const cur = m.get(k(i.Key)); if (!cur) { const e = new Error("cond"); e.name = "ConditionalCheckFailedException"; throw e; }
+      const v = i.ExpressionAttributeValues;
+      if (v[":k"]) Object.assign(cur, { calendarFeedToken: v[":k"] });
+      if (v[":b"]) Object.assign(cur, { busy: v[":b"], lastOkAt: v[":t"], lastError: undefined });
+      if (v[":e"]) Object.assign(cur, { lastError: v[":e"] });
+      cur.lastSyncAt = v[":t"] || cur.lastSyncAt; return {};
+    }
+  } };
+  return { ddb, cmd, tables, t };
+}
+
+test("calendars: add reads busy times, never returns the secret address; bad links are not saved", async () => {
+  const { ddb, cmd, t } = fakeDdb();
+  const T = { calendar: "CarsidoMechanicCalendar_test", profile: "CarsidoMechanicProfile_test" };
+  let body = GOOD;
+  const cals = makeCalendars({ ddb, T, cmd, fetchImpl: async () => res(200, body) });
+  const p = { mechanicUserId: "m1", timeZone: TZ };
+  const now = Date.parse("2027-01-10T00:00:00Z");
+  const secret = "https://calendar.google.com/calendar/ical/me%40gmail.com/private-SECRET123/basic.ics";
+  const r = await cals.add(p, secret, "", now);
+  assert.equal(r.calendar.provider, "google");
+  assert.equal(r.calendar.busyCount, 1);
+  assert.ok(!JSON.stringify(r).includes("SECRET123"), "address never echoed");
+  assert.equal((await cals.add(p, secret, "", now)).error, "already_added");
+  body = "<html>sign in</html>";
+  assert.equal((await cals.add(p, "https://calendar.google.com/other.ics", "", now)).error, "not_a_calendar");
+  assert.equal(t(T.calendar).size, 1);
+  const busy = await cals.busyFor("m1", now, now + 7 * 86400000);
+  assert.deepEqual(busy, [{ startAt: "2027-01-12T20:00:00.000Z", endAt: "2027-01-12T21:00:00.000Z" }]);
+  assert.equal((await cals.add(p, "https://evil.example.com/a.ics", "", now)).error, "unsupported_provider");
+});
+
+test("calendars: a failing sync keeps the last busy times (never suddenly 'free')", async () => {
+  const { ddb, cmd } = fakeDdb();
+  const T = { calendar: "CarsidoMechanicCalendar_t2", profile: "CarsidoMechanicProfile_t2" };
+  let up = true;
+  const cals = makeCalendars({ ddb, T, cmd, fetchImpl: async () => (up ? res(200, GOOD) : res(503)) });
+  const now = Date.parse("2027-01-10T00:00:00Z");
+  await cals.add({ mechanicUserId: "m1", timeZone: TZ }, "https://calendar.google.com/a.ics", "", now);
+  up = false;
+  const s = await cals.sweep(now + 20 * 60000, async () => TZ);
+  assert.deepEqual(s, { due: 1, ok: 0, failed: 1 });
+  const [c] = await cals.list("m1");
+  assert.equal(c.lastError, "http_503");
+  assert.equal(c.busy.length, 1);
+});
+
+test("calendar feed token: created once, rotates, checked in constant time", async () => {
+  const { ddb, cmd, t } = fakeDdb();
+  const T = { calendar: "CarsidoMechanicCalendar_t2", profile: "CarsidoMechanicProfile_t2" };
+  t(T.profile).set(JSON.stringify({ mechanicUserId: "m1" }), { mechanicUserId: "m1" });
+  const cals = makeCalendars({ ddb, T, cmd, fetchImpl: async () => res(200, GOOD) });
+  const a = await cals.feedToken("m1", {}, 0);
+  assert.equal(await cals.feedToken("m1", {}, 0), a);
+  assert.ok(await cals.checkFeedToken("m1", a));
+  const b = await cals.feedToken("m1", { rotate: true }, 0);
+  assert.notEqual(a, b);
+  assert.equal(await cals.checkFeedToken("m1", a), false, "old link stops working");
+  assert.equal(await cals.checkFeedToken("nobody", b), false);
+  assert.equal(await cals.checkFeedToken("m1", "short"), false);
+});

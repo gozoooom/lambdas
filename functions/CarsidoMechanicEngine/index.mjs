@@ -48,6 +48,8 @@ import { isValidTimeZone } from "./tz.mjs";
 import { DEFAULT_CONFIG, CONFIG_KEYS } from "./defaults.mjs";
 import { makeDispatch } from "./dispatch.mjs";
 import { makePush } from "./push.mjs";
+import { makeRatings } from "./ratingsStore.mjs";
+import { deriveStats, ratingView } from "./ratings.mjs";
 import { validateBookingRequest } from "./jobs.mjs";
 
 const REGION = process.env.AWS_REGION || "us-west-2";
@@ -62,6 +64,8 @@ const tables = (context) => {
     profile: `CarsidoMechanicProfile${s}`,
     job: `CarsidoMechanicJob${s}`,
     request: `CarsidoMechanicRequest${s}`,
+    rating: `CarsidoMechanicRating${s}`,
+    customer: `CarsidoMechanicCustomer${s}`,
     userShop: `ZoooomMechanicUserShop${s}`,
   };
 };
@@ -204,7 +208,7 @@ async function planFor(T, profile, now) {
 
 // ── HTTP: /MechanicPlans (public) ───────────────────────────────────────────
 async function publicPlans(T, now) {
-  const { plans, customerFees, services } = await loadAll(ddb, T.config, ["plans", "customerFees", "services"]);
+  const { plans, customerFees, services, ratings } = await loadAll(ddb, T.config, ["plans", "customerFees", "services", "ratings"]);
   const p = plans.value;
   const offerLive = p.launchOffer?.enabled && now < Date.parse(p.launchOffer.endsAt);
   return reply(200, {
@@ -220,7 +224,8 @@ async function publicPlans(T, now) {
     } : null,
     services: Object.fromEntries(Object.entries(services.value).map(([k, s]) =>
       [k, { label: s.label, capability: s.capability, requiresVerified: !!s.requiresVerified }])),
-    config: { plans: plans.version, customerFees: customerFees.version, services: services.version },
+    ratingTags: ratings.value.tags,
+    config: { plans: plans.version, customerFees: customerFees.version, services: services.version, ratings: ratings.version },
   }, { "Cache-Control": "public, max-age=60" });
 }
 
@@ -371,7 +376,7 @@ async function runMatch(T, request, now, onlyProfile = null) {
     const thisMonth = jobs.filter((j) => j.startAt.slice(0, 7) === monthKey).length;
     const last7 = jobs.filter((j) => Date.parse(j.startAt) >= now - 7 * 86400000 && Date.parse(j.startAt) <= now).length;
     return {
-      profile, jobs,
+      profile: { ...profile, stats: deriveStats(profile) }, jobs,
       busy: [], // external calendar busy times arrive with calendar sync (phase 4)
       plan: effectivePlan(profile, cfg.plans, now, thisMonth),
       jobsLast7Days: last7,
@@ -402,6 +407,10 @@ async function staffSetCapability(T, b, now) {
   return { ok: true, capabilities: caps };
 }
 
+function ratingsFor(T) {
+  return makeRatings({ ddb, T, loadRatingsConfig: () => loadConfig(ddb, T.config, "ratings") });
+}
+
 function dispatcherFor(T) {
   return makeDispatch({
     ddb, T,
@@ -409,6 +418,7 @@ function dispatcherFor(T) {
     matchFor: (request, now, profile) => runMatch(T, request, now, profile || null),
     getProfile: (id) => getProfile(T, id),
     push: makePush({ ddb, T, GetCommand, UpdateCommand }),
+    ratings: ratingsFor(T),
   });
 }
 
@@ -446,7 +456,9 @@ async function mechanicJobs(event, context, T, now) {
   else if (action === "decline-offer") r = await withFlush(d, (x) => x.decline(id, caller.userId, str(body.reason, 200), now));
   else if (action === "job-status") r = await withFlush(d, (x) => x.setJobStatus(id, caller.userId, str(body.status, 20), now));
   else if (action === "cancel-job") r = await withFlush(d, (x) => x.mechanicCancel(id, caller.userId, str(body.reason, 300), now));
-  else return reply(400, { error: "unknown_action", actions: ["accept-offer", "decline-offer", "job-status", "cancel-job"] });
+  else if (action === "rate-customer") r = await ratingsFor(T).rate("mechanic", id, caller.userId,
+    { customerStars: body.customerStars, tags: body.tags, comment: body.comment }, now);
+  else return reply(400, { error: "unknown_action", actions: ["accept-offer", "decline-offer", "job-status", "cancel-job", "rate-customer"] });
   const { http = 200, ...rest } = r;
   if (rest.job) { const { customerUserId, ...job } = rest.job; rest.job = job; } // mechanic never gets the customer id
   return reply(http, rest);
@@ -470,6 +482,16 @@ async function direct(event, T, now) {
       return withFlush(dispatcherFor(T), (d) => d.customerCancel(str(event.requestId, 80), str(event.customerUserId, 80), now));
     case "get-request":
       return (await dispatcherFor(T).getRequest(str(event.requestId, 80))) || { error: "not_found" };
+    case "rate-mechanic": {
+      const { http, ...rest } = await ratingsFor(T).rate("customer", str(event.jobId, 80), str(event.customerUserId, 80),
+        { mechanicStars: event.mechanicStars, workStars: event.workStars, tags: event.tags, comment: event.comment }, now);
+      return rest;
+    }
+    case "get-rating": {
+      const row = await ratingsFor(T).getRow(str(event.jobId, 80));
+      if (!row || row.customerUserId !== str(event.customerUserId, 80)) return { error: "not_found" };
+      return ratingView(row, "customer");
+    }
     case "sweep-offers":
       return withFlush(dispatcherFor(T), (d) => d.sweep(now));
     case "config-get":

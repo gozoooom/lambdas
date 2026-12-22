@@ -304,3 +304,70 @@ test("push: sends to every device, removes DeviceNotRegistered tokens, never thr
   const broken = makePush({ ddb, T: { profile: "P" }, GetCommand, UpdateCommand, fetchImpl: async () => { throw new Error("network down"); } });
   assert.equal((await broken("m1", "job_booked", { label: "x" })).sent, 0);
 });
+
+// ── ratings ──────────────────────────────────────────────────────────────
+import { validateRating, shouldReveal, revealEffects, deriveStats, ratingView } from "./ratings.mjs";
+import { withCustomerContext } from "./jobs.mjs";
+const RC = DEFAULT_CONFIG.ratings;
+
+test("rating validation: stars 1-5, only configured tags", () => {
+  assert.deepEqual(validateRating("customer", { mechanicStars: 5, workStars: 4, tags: ["On time"] }, RC).errors, []);
+  const bad = validateRating("customer", { mechanicStars: 6, workStars: 0, tags: ["Amazing vibes"] }, RC);
+  assert.equal(bad.errors.length, 3, bad.errors.join("; "));
+  assert.deepEqual(validateRating("mechanic", { customerStars: 2, tags: ["No-show"] }, RC).errors, []);
+  assert.ok(validateRating("mechanic", { customerStars: 4, tags: ["On time"] }, RC).errors[0].includes("unknown tags"));
+});
+
+test("blind: revealed only when both rated, or the window has passed", () => {
+  const base = { revealed: false, revealAt: "2027-01-20T00:00:00Z" };
+  const t = Date.parse("2027-01-15T00:00:00Z");
+  assert.equal(shouldReveal({ ...base, byCustomer: {} }, t), false);
+  assert.equal(shouldReveal({ ...base, byCustomer: {}, byMechanic: {} }, t), true);
+  assert.equal(shouldReveal({ ...base, byMechanic: {} }, Date.parse("2027-01-21T00:00:00Z")), true);
+  const v = ratingView({ ...base, byMechanic: { customerStars: 4 }, byCustomer: { mechanicStars: 1, workStars: 1 } }, "mechanic");
+  assert.equal(v.status, "waiting_for_other_side");
+  assert.equal(v.theirs, null, "the other side stays hidden until reveal");
+});
+
+test("reveal effects: <=2 from either side = never match; 5+5 = preferred", () => {
+  assert.equal(revealEffects({ byCustomer: { mechanicStars: 5, workStars: 2 } }, RC).neverMatch, true);
+  assert.equal(revealEffects({ byMechanic: { customerStars: 1 } }, RC).neverMatch, true);
+  const good = revealEffects({ byCustomer: { mechanicStars: 5, workStars: 5 }, byMechanic: { customerStars: 5 } }, RC);
+  assert.deepEqual(good, { neverMatch: false, preferred: true, mechanicStars: 5 });
+  assert.equal(revealEffects({ byCustomer: { mechanicStars: 5, workStars: 4 } }, RC).preferred, false);
+  assert.equal(revealEffects({ byCustomer: { mechanicStars: 5, workStars: 5 }, byMechanic: { customerStars: 2 } }, RC).preferred, false);
+});
+
+test("stats: rates only count after enough samples; per-service counts", () => {
+  const s1 = deriveStats({ statRatingSum: 9, statRatingCount: 2, statArrivals: 5, statOnTime: 4, statOffers: 10, statReplies: 9, statSvc_brakes: 7 });
+  assert.equal(s1.rating, undefined);
+  assert.equal(s1.onTimeRate, 0.8);
+  assert.equal(s1.replyRate, 0.9);
+  assert.equal(s1.byService.brakes, 7);
+  assert.equal(deriveStats({ statRatingSum: 14, statRatingCount: 3 }).rating, 4.67);
+});
+
+test("customer context: blocks merge, preferred is automatic, someone_now skips it", () => {
+  const ctx = { neverMatchMechanicIds: ["bad"], customerHistory: { a: 3 }, preferredMechanicUserId: "fav" };
+  const r = withCustomerContext(req(), ctx);
+  assert.deepEqual(r.neverMatchMechanicIds, ["bad"]);
+  assert.equal(r.preferredMechanicUserId, "fav");
+  assert.equal(r.customerHistory.a, 3);
+  assert.equal(withCustomerContext(req({ ifPreferredUnavailable: "someone_now" }), ctx).preferredMechanicUserId, undefined);
+  assert.equal(withCustomerContext(req(), { ...ctx, neverMatchMechanicIds: ["fav"] }).preferredMechanicUserId, undefined);
+});
+
+test("a preferred mechanic who can never do this job is ignored, not asked about", () => {
+  const r = match(req({ serviceType: "brakes", preferredMechanicUserId: "p" }),
+    [mech("a"), mech("p", { profile: { capabilities: { basic_maintenance: { status: "claimed" } } } })], config, NOW);
+  assert.equal(r.preferred.reason, "missing_capability");
+  assert.equal(nextStep(0, r, "ask", 5).kind, "book");
+  const busy = match(req({ preferredMechanicUserId: "p" }), [mech("a"), mech("p", { profile: { takingJobs: false } })], config, NOW);
+  assert.equal(nextStep(0, busy, "ask", 5).kind, "needs_choice");
+});
+
+test("real stats change the ranking: a proven on-time mechanic beats a late one at a tie", () => {
+  const late = mech("late", { profile: { stats: { onTimeRate: 0.5 } } });
+  const good = mech("good", { profile: { stats: { onTimeRate: 1 } } });
+  assert.equal(match(req(), [late, good], config, NOW).matches[0].mechanicUserId, "good");
+});

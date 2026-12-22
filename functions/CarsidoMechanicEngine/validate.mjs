@@ -57,6 +57,16 @@ export function validateConfig(key, v) {
       need(typeof s.requiresVerified === "boolean", `services.${k}.requiresVerified true/false`);
       need(pos(s.typicalMinutes), `services.${k}.typicalMinutes > 0`);
     }
+  } else if (key === "ratings") {
+    need(Number.isInteger(v.revealAfterDays) && v.revealAfterDays >= 1 && v.revealAfterDays <= 60, "revealAfterDays 1-60");
+    need(Number.isInteger(v.neverMatchAtOrBelow) && v.neverMatchAtOrBelow >= 0 && v.neverMatchAtOrBelow <= 4, "neverMatchAtOrBelow 0-4");
+    need(Number.isInteger(v.preferredMinStars) && v.preferredMinStars >= 3 && v.preferredMinStars <= 5, "preferredMinStars 3-5");
+    for (const side of ["aboutMechanic", "aboutCustomer"]) {
+      for (const pol of ["positive", "negative"]) {
+        const l = v.tags?.[side]?.[pol];
+        need(Array.isArray(l) && l.length <= 12 && l.every((t) => typeof t === "string" && t.length <= 40), `tags.${side}.${pol}: up to 12 short strings`);
+      }
+    }
   } else {
     e.push(`unknown config key "${key}"`);
   }

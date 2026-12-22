@@ -26,11 +26,12 @@
  */
 import { randomUUID } from "node:crypto";
 import { GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
-import { canTransition, nextStep, REQUEST_FINAL, JOB_TRANSITIONS } from "./jobs.mjs";
+import { canTransition, nextStep, REQUEST_FINAL, JOB_TRANSITIONS, withCustomerContext } from "./jobs.mjs";
+import { ratingView } from "./ratings.mjs";
 
 const iso = (t) => new Date(t).toISOString();
 
-export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push }) {
+export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, ratings }) {
   const event = (kind, now, extra = {}) => ({ kind, at: iso(now), ...extra });
   const outbox = [];
 
@@ -198,7 +199,10 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push }) {
   }
 
   // ── customer (direct invoke today; a consumer route in phase 5) ──────────────
-  async function book(customerUserId, request, now) {
+  async function book(customerUserId, requestIn, now) {
+    // Blocks, history and the preferred mechanic come from this customer's past jobs.
+    const ctx = ratings ? await ratings.customerContext(customerUserId) : null;
+    const request = withCustomerContext(requestIn, ctx);
     const row = {
       requestId: `req_${randomUUID()}`, customerUserId, request, status: "new", tried: [],
       createdAt: iso(now), updatedAt: iso(now), timeline: [event("created", now)],
@@ -252,6 +256,7 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push }) {
       values: { ":offered": "offered", ":me": mechanicUserId, ":exp": row.offerExpiresAt },
     };
     const r = await bookFor(row, mechanicUserId, now, guard);
+    if (ratings) await ratings.onOffer(mechanicUserId, true);
     if (r.ok) return { http: 200, status: "booked", job: r.job };
     if (r.reason === "request_changed") return { http: 409, error: "offer_no_longer_open" };
     // Accepting would now make them late (or their calendar changed): pass it on.
@@ -265,6 +270,7 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push }) {
     if (!row || row.offeredTo !== mechanicUserId || row.status !== "offered") return { http: 404, error: "no_open_offer" };
     await saveRequest(row, { updatedAt: iso(now) }, [], undefined, {},
       [event("declined", now, { mechanicUserId, reason: reason || null })]);
+    if (ratings) await ratings.onOffer(mechanicUserId, true);
     const next = await dispatch(row, now, {
       cond: "#s = :offered AND offeredTo = :me", values: { ":offered": "offered", ":me": mechanicUserId },
     });
@@ -289,13 +295,15 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push }) {
       try {
         await saveRequest(row, { updatedAt: iso(now) }, [], guard.cond, guard.values,
           [event("offer_expired", now, { mechanicUserId: row.offeredTo })]);
+        if (ratings) await ratings.onOffer(row.offeredTo, false);
         const next = await dispatch(row, now, guard);
         out.push({ requestId: row.requestId, expired: row.offeredTo, now: next.status });
       } catch (e) {
         if (e.name !== "ConditionalCheckFailedException") throw e; // accepted/declined meanwhile: fine
       }
     }
-    return { swept: out.length, results: out };
+    const revealed = ratings ? await ratings.sweepReveals(now) : 0;
+    return { swept: out.length, results: out, ratingsRevealed: revealed };
   }
 
   async function myOffersAndJobs(mechanicUserId, fromIso, toIso, now) {
@@ -315,7 +323,11 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push }) {
     const offerView = (o) => ({ requestId: o.requestId, serviceType: o.request.serviceType, vehicleType: o.request.vehicleType,
       addressLabel: o.request.addressLabel, location: o.request.location, windowStart: o.request.windowStart,
       windowEnd: o.request.windowEnd, arrivalAt: o.offerArrivalAt, notes: o.request.notes, offerExpiresAt: o.offerExpiresAt });
-    const jobView = ({ customerUserId, timeline, ...j }) => ({ ...j, timeline });
+    const done = (jobs.Items || []).filter((j) => j.status === "completed").map((j) => j.jobId);
+    const rows = ratings && done.length ? await ratings.rowsForJobs(done) : {};
+    const jobView = ({ customerUserId, timeline, ...j }) => ({
+      ...j, timeline, ...(j.status === "completed" ? { rating: ratingView(rows[j.jobId], "mechanic") } : {}),
+    });
     return {
       offers: (offers.Items || []).filter((o) => o.status === "offered").map(offerView),
       jobs: (jobs.Items || []).map(jobView),
@@ -336,6 +348,8 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push }) {
       ExpressionAttributeNames: { "#s": "status" },
       ExpressionAttributeValues: { ":to": to, ":from": job.status, ":me": mechanicUserId, ":now": iso(now), ":tl": [event(to, now)] },
     }));
+    if (ratings && to === "arrived") await ratings.onArrived(job, now);
+    if (ratings && to === "completed") await ratings.onCompleted(job, now);
     if (to === "en_route") notify("mechanic_on_the_way", { customerUserId: job.customerUserId }, { jobId }, now);
     if (to === "arrived") notify("mechanic_arrived", { customerUserId: job.customerUserId }, { jobId }, now);
     if (to === "completed") notify("job_completed_rate", { customerUserId: job.customerUserId, mechanicUserId }, { jobId }, now);

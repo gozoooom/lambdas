@@ -108,6 +108,23 @@ export const DEFAULT_CONFIG = {
     ],
   },
 
+  // Two-way quick ratings (user, Dec 20 2026). Blind until both rate or the window ends.
+  ratings: {
+    revealAfterDays: 7,
+    neverMatchAtOrBelow: 2,     // either side gives this or less = that pair is never matched again
+    preferredMinStars: 5,       // customer gives the mechanic AND the work at least this = preferred mechanic
+    tags: {
+      aboutMechanic: {
+        positive: ["On time", "Explained clearly", "Fair price", "Clean work", "Friendly"],
+        negative: ["Late", "Unclear about cost", "Left a mess", "Problem not fixed", "Rude"],
+      },
+      aboutCustomer: {
+        positive: ["Car was ready", "Easy to find", "Clear about the problem", "Friendly"],
+        negative: ["No-show", "Car not accessible", "Changed the job on site", "Rude", "Unsafe spot"],
+      },
+    },
+  },
+
   // Each catalog service names the capability it needs. Safety-critical work needs a
   // VERIFIED capability; claimed is enough for detailing, basic maintenance and tires.
   services: {

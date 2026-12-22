@@ -74,9 +74,20 @@ export function validateBookingRequest(input, config, now) {
  *   { kind: "book", match }              instant-book mechanic: create the job now
  *   { kind: "offer", match }             confirm-mode mechanic: offer with a deadline
  */
+/**
+ * Reasons that mean the preferred mechanic could never do THIS job (wrong service,
+ * out of area, blocked). Waiting would not help, so the preference is ignored
+ * instead of asking the customer. Only timing reasons (off duty, busy, can't make
+ * the window) ask "wait for them, or someone now?".
+ */
+const PREFERENCE_IRRELEVANT = new Set(["missing_capability", "capability_not_verified", "capability_paused",
+  "vehicle_type", "missing_tools", "outside_service_area", "never_match", "no_home_base", "plan_job_cap"]);
+
 export function nextStep(round, result, policy, maxRounds) {
   if (result.error) return { kind: "no_match", reason: result.error };
-  if (round === 0 && result.preferred && !result.preferred.available) {
+  const pref = result.preferred;
+  const prefMatters = pref && !pref.available && !PREFERENCE_IRRELEVANT.has(pref.reason) && !String(pref.reason).startsWith("standing_");
+  if (round === 0 && prefMatters) {
     if (policy === "wait") return { kind: "waiting_for_preferred", preferred: result.preferred };
     if (policy !== "someone_now") return { kind: "needs_choice", preferred: result.preferred };
   }
@@ -84,4 +95,24 @@ export function nextStep(round, result, policy, maxRounds) {
   const m = result.matches?.[0];
   if (!m) return { kind: "no_match", reason: "no_mechanic_on_time" };
   return m.bookingMode === "instant" ? { kind: "book", match: m } : { kind: "offer", match: m };
+}
+
+/**
+ * Merge what we know about the customer into their request: pairs that must never
+ * be matched again, their history with each mechanic (ranking), and their
+ * preferred mechanic (set automatically when they rated mechanic AND work highly).
+ * An explicit preferredMechanicUserId on the request wins; "someone_now" skips it.
+ */
+export function withCustomerContext(request, ctx) {
+  if (!ctx) return request;
+  const never = [...new Set([...(request.neverMatchMechanicIds || []), ...(ctx.neverMatchMechanicIds || [])])];
+  const preferred = request.preferredMechanicUserId
+    || (request.ifPreferredUnavailable !== "someone_now" && ctx.preferredMechanicUserId && !never.includes(ctx.preferredMechanicUserId)
+      ? ctx.preferredMechanicUserId : undefined);
+  return {
+    ...request,
+    neverMatchMechanicIds: never.length ? never : undefined,
+    customerHistory: { ...(ctx.customerHistory || {}), ...(request.customerHistory || {}) },
+    preferredMechanicUserId: preferred,
+  };
 }

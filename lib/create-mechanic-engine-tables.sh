@@ -18,6 +18,11 @@
 #                                 GSI OpenOfferIndex (openOffer, offerExpiresAt): SPARSE, only rows
 #                                 with an open offer, so the every-minute sweep reads only those.
 #                                 GSI CustomerIndex (customerUserId, createdAt). PITR on.
+#   CarsidoMechanicRating_{env}   jobId (HASH): blind two-way rating per completed job.
+#                                 GSI OpenRevealIndex (openReveal, revealAt) SPARSE: still-blind rows.
+#                                 GSI MechanicIndex (mechanicUserId, completedAt). PITR on.
+#   CarsidoMechanicCustomer_{env} customerUserId (HASH): never-match set, preferred mechanic,
+#                                 hist_<mechanicUserId> counters. PITR on.
 set -euo pipefail
 REGION="${AWS_REGION:-us-west-2}"
 ENVS=("$@"); [ ${#ENVS[@]} -eq 0 ] && ENVS=(dev)
@@ -71,7 +76,29 @@ for ENV in "${ENVS[@]}"; do
       --query 'TableDescription.TableStatus' --output text
   fi
 
-  for T in "CarsidoMechanicConfig_${ENV}" "CarsidoMechanicJob_${ENV}" "CarsidoMechanicRequest_${ENV}"; do
+  T="CarsidoMechanicRating_${ENV}"
+  if exists "$T"; then echo "✓ $T exists"; else
+    aws dynamodb create-table --region "$REGION" --table-name "$T" \
+      --attribute-definitions AttributeName=jobId,AttributeType=S AttributeName=openReveal,AttributeType=S \
+        AttributeName=revealAt,AttributeType=S AttributeName=mechanicUserId,AttributeType=S AttributeName=completedAt,AttributeType=S \
+      --key-schema AttributeName=jobId,KeyType=HASH \
+      --billing-mode PAY_PER_REQUEST --tags $(tag "$ENV") \
+      --global-secondary-indexes '[
+        {"IndexName":"OpenRevealIndex","KeySchema":[{"AttributeName":"openReveal","KeyType":"HASH"},{"AttributeName":"revealAt","KeyType":"RANGE"}],"Projection":{"ProjectionType":"KEYS_ONLY"}},
+        {"IndexName":"MechanicIndex","KeySchema":[{"AttributeName":"mechanicUserId","KeyType":"HASH"},{"AttributeName":"completedAt","KeyType":"RANGE"}],"Projection":{"ProjectionType":"ALL"}}]' \
+      --query 'TableDescription.TableStatus' --output text
+  fi
+
+  T="CarsidoMechanicCustomer_${ENV}"
+  if exists "$T"; then echo "✓ $T exists"; else
+    aws dynamodb create-table --region "$REGION" --table-name "$T" \
+      --attribute-definitions AttributeName=customerUserId,AttributeType=S \
+      --key-schema AttributeName=customerUserId,KeyType=HASH \
+      --billing-mode PAY_PER_REQUEST --tags $(tag "$ENV") \
+      --query 'TableDescription.TableStatus' --output text
+  fi
+
+  for T in "CarsidoMechanicConfig_${ENV}" "CarsidoMechanicJob_${ENV}" "CarsidoMechanicRequest_${ENV}" "CarsidoMechanicRating_${ENV}" "CarsidoMechanicCustomer_${ENV}"; do
     aws dynamodb wait table-exists --table-name "$T" --region "$REGION"
     aws dynamodb update-continuous-backups --region "$REGION" --table-name "$T" \
       --point-in-time-recovery-specification PointInTimeRecoveryEnabled=true \

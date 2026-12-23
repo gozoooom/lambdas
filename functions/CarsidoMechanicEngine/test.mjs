@@ -486,6 +486,8 @@ function fakeDdb() {
       if (v[":k"]) Object.assign(cur, { calendarFeedToken: v[":k"] });
       if (v[":b"]) Object.assign(cur, { busy: v[":b"], lastOkAt: v[":t"], lastError: undefined });
       if (v[":e"]) Object.assign(cur, { lastError: v[":e"] });
+      if (v[":c"]) cur.jobsCalendarId = v[":c"];
+      if (v[":h"]) cur.eventHashes = v[":h"];
       cur.lastSyncAt = v[":t"] || cur.lastSyncAt; return {};
     }
   } };
@@ -556,4 +558,123 @@ test("calendar sweep stops starting batches when time runs low; the rest stay du
   assert.equal(r.deferred, 2);
   const r2 = await cals.sweep(now + 21 * 60000, async () => TZ);
   assert.equal(r2.due, 2, "only the deferred ones are still due");
+});
+
+// ── Google Calendar connection (fake Google) ──────────────────────────────
+import * as GC from "./googleCal.mjs";
+
+function fakeGoogle({ scope = "openid email https://www.googleapis.com/auth/calendar.freebusy https://www.googleapis.com/auth/calendar.app.created", refreshOk = true } = {}) {
+  const calls = [];
+  const events = new Map();
+  let calendars = new Set();
+  const json = (status, body) => ({ status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(body) });
+  const idTok = "x." + Buffer.from(JSON.stringify({ sub: "1234567890", email: "mech@example.com" })).toString("base64url") + ".y";
+  const f = async (url, init = {}) => {
+    const m = init.method || "GET";
+    calls.push({ m, url, body: init.body });
+    if (url.endsWith("/token")) {
+      const p = new URLSearchParams(init.body);
+      if (p.get("grant_type") === "authorization_code") return p.get("code") === "good" ? json(200, { access_token: "at", refresh_token: "rt-SECRET", scope, id_token: idTok }) : json(400, { error: "invalid_grant" });
+      return refreshOk ? json(200, { access_token: "at2" }) : json(400, { error: "invalid_grant" });
+    }
+    if (url.endsWith("/revoke")) return json(200, {});
+    if (url.endsWith("/freeBusy")) return json(200, { calendars: { primary: { busy: [{ start: "2027-01-12T17:00:00Z", end: "2027-01-12T18:00:00Z" }, { start: "2027-01-12T17:30:00Z", end: "2027-01-12T19:00:00Z" }] } } });
+    const calM = url.match(/\/calendars\/([^/]+)$/);
+    if (url.endsWith("/calendars") && m === "POST") { calendars.add("carsido-cal"); return json(200, { id: "carsido-cal" }); }
+    if (calM && m === "GET") return calendars.has(decodeURIComponent(calM[1])) ? json(200, {}) : json(404, {});
+    if (calM && m === "DELETE") { calendars.delete(decodeURIComponent(calM[1])); return json(204, {}); }
+    const evM = url.match(/\/events\/([^/]+)$/);
+    if (evM && m === "PUT") return events.has(evM[1]) ? (events.set(evM[1], JSON.parse(init.body)), json(200, {})) : json(404, {});
+    if (url.endsWith("/events") && m === "POST") { const b = JSON.parse(init.body); events.set(b.id, b); return json(200, b); }
+    if (evM && m === "DELETE") { events.delete(evM[1]); return json(204, {}); }
+    return json(500, {});
+  };
+  return { f, calls, events, calendars: () => calendars };
+}
+const fakeKms = { encrypt: async (p, ctx) => Buffer.from(JSON.stringify({ p, ctx })).toString("base64"), decrypt: async (b, ctx) => {
+  const o = JSON.parse(Buffer.from(b, "base64").toString()); if (JSON.stringify(o.ctx) !== JSON.stringify(ctx)) throw new Error("context mismatch"); return o.p; } };
+const CID = GC.GOOGLE_CLIENTS.dev;
+const goodBody = { code: "good", codeVerifier: "v".repeat(64), clientId: CID, redirectUri: GC.redirectFor(CID) };
+const jobRow = (id, status = "booked") => ({ jobId: `job_${id}`, serviceType: "brakes", status, startAt: "2027-01-12T20:00:00Z", endAt: "2027-01-12T21:30:00Z",
+  windowStart: "2027-01-12T20:00:00Z", windowEnd: "2027-01-12T22:00:00Z", addressLabel: "Valencia St", customerUserId: "cust-x" });
+
+test("google: redirect + event ids are what Google accepts", () => {
+  assert.equal(GC.redirectFor(CID), "com.googleusercontent.apps.360445316492-9b2m4d5849hj0g5t4p47alfi3vr10un4:/oauthredirect");
+  assert.match(GC.eventIdFor("job_3f2a9c1e-0b7d-4e55-9a10-aa00bb11cc22"), /^[a-v0-9]{5,1024}$/);
+});
+
+test("google connect: wrong client or redirect refused before calling Google", async () => {
+  const g = fakeGoogle(); const { ddb, cmd } = fakeDdb();
+  const cals = makeCalendars({ ddb, T: { calendar: "CarsidoMechanicCalendar_g1", profile: "P" }, cmd, fetchImpl: g.f, env: "dev", kms: fakeKms });
+  const p = { mechanicUserId: "m1", timeZone: TZ };
+  assert.equal((await cals.connectGoogle(p, { ...goodBody, clientId: GC.GOOGLE_CLIENTS.prod }, 0)).error, "wrong_client");
+  assert.equal((await cals.connectGoogle(p, { ...goodBody, redirectUri: "https://evil.example.com/cb" }, 0)).error, "wrong_client");
+  assert.equal(g.calls.length, 0);
+});
+
+test("google connect: busy permission unticked -> refused and access revoked", async () => {
+  const g = fakeGoogle({ scope: "openid email https://www.googleapis.com/auth/calendar.app.created" }); const { ddb, cmd, t } = fakeDdb();
+  const T = { calendar: "CarsidoMechanicCalendar_g2", profile: "P" };
+  const cals = makeCalendars({ ddb, T, cmd, fetchImpl: g.f, env: "dev", kms: fakeKms });
+  const r = await cals.connectGoogle({ mechanicUserId: "m1", timeZone: TZ }, goodBody, 0);
+  assert.equal(r.error, "no_busy_permission");
+  assert.ok(g.calls.some((c) => c.url.endsWith("/revoke")));
+  assert.equal(t(T.calendar).size, 0);
+});
+
+test("google connect: token stored encrypted, busy merged, jobs written once, cancelled removed", async () => {
+  const g = fakeGoogle(); const { ddb, cmd, t } = fakeDdb();
+  const T = { calendar: "CarsidoMechanicCalendar_g3", profile: "P" };
+  let jobs = [jobRow("aaaa1111"), jobRow("bbbb2222")];
+  const cals = makeCalendars({ ddb, T, cmd, fetchImpl: g.f, env: "dev", kms: fakeKms, jobsFor: async () => jobs, labelsFor: async () => ({ brakes: "Brakes" }) });
+  const now = Date.parse("2027-01-10T00:00:00Z");
+  const r = await cals.connectGoogle({ mechanicUserId: "m1", timeZone: TZ }, goodBody, now);
+  assert.equal(r.calendar.kind, "google");
+  assert.equal(r.calendar.hint, "mech@example.com");
+  assert.equal(r.calendar.writesJobs, true);
+  assert.equal(r.calendar.busyCount, 1, "overlapping busy blocks merged");
+  const row = [...t(T.calendar).values()][0];
+  assert.ok(!JSON.stringify(row).includes("rt-SECRET"), "refresh token never stored in clear");
+  assert.equal(g.events.size, 2);
+  const ev = [...g.events.values()][0];
+  assert.equal(ev.summary, "Carsido: Brakes");
+  assert.ok(!JSON.stringify(ev).includes("cust-x"), "no customer id in their calendar");
+  assert.match(ev.description, /12:00 PM to 2:00 PM/, "arrival window in the mechanic's time zone");
+  const writes = () => g.calls.filter((c) => /\/events/.test(c.url) && c.m !== "GET").length;
+  const before = writes();
+  await cals.syncOne(row, TZ, now + 20 * 60000);
+  assert.equal(writes(), before, "nothing changed -> nothing written");
+  jobs = [jobRow("aaaa1111"), jobRow("bbbb2222", "cancelled")];
+  await cals.syncOne([...t(T.calendar).values()][0], TZ, now + 40 * 60000);
+  assert.equal(g.events.size, 1, "cancelled job taken out of their calendar");
+});
+
+test("google: revoked access shows Reconnect and keeps the last busy times", async () => {
+  const g = fakeGoogle(); const { ddb, cmd, t } = fakeDdb();
+  const T = { calendar: "CarsidoMechanicCalendar_g4", profile: "P" };
+  const cals = makeCalendars({ ddb, T, cmd, fetchImpl: g.f, env: "dev", kms: fakeKms });
+  await cals.connectGoogle({ mechanicUserId: "m1", timeZone: TZ }, goodBody, 0);
+  const g2 = fakeGoogle({ refreshOk: false });
+  const cals2 = makeCalendars({ ddb, T, cmd, fetchImpl: g2.f, env: "dev", kms: fakeKms });
+  const res = await cals2.syncOne([...t(T.calendar).values()][0], TZ, 60 * 60000);
+  assert.equal(res.error, "reconnect_needed");
+  const row = [...t(T.calendar).values()][0];
+  assert.equal(row.lastError, "reconnect_needed");
+  assert.equal(row.busy.length, 1);
+});
+
+test("google remove: deletes our jobs calendar and revokes", async () => {
+  const g = fakeGoogle(); const { ddb, cmd, t } = fakeDdb();
+  const T = { calendar: "CarsidoMechanicCalendar_g5", profile: "P" };
+  const cals = makeCalendars({ ddb, T, cmd, fetchImpl: g.f, env: "dev", kms: fakeKms, jobsFor: async () => [] });
+  const r = await cals.connectGoogle({ mechanicUserId: "m1", timeZone: TZ }, goodBody, 0);
+  assert.equal(g.calendars().size, 1);
+  assert.ok((await cals.remove("m1", r.calendar.calendarId)).removed);
+  assert.equal(g.calendars().size, 0);
+  assert.ok(g.calls.filter((c) => c.url.endsWith("/revoke")).length >= 1);
+  assert.equal(t(T.calendar).size, 0);
+});
+
+test("google: a token encrypted for one mechanic can't be decrypted as another", async () => {
+  await assert.rejects(fakeKms.decrypt(await fakeKms.encrypt("x", { app: "a", env: "dev", mechanicUserId: "m1" }), { app: "a", env: "dev", mechanicUserId: "m2" }));
 });

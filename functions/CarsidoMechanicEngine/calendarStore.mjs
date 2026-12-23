@@ -10,9 +10,13 @@
  * never sent back to the app: the app sees provider, label, a masked hint and sync status.
  *
  * Table CarsidoMechanicCalendar_{env}: mechanicUserId (HASH) + calendarId (RANGE).
+ *   kind "ical"   (default): url + busy.
+ *   kind "google": tokenCt (refresh token, KMS-encrypted with context app/env/mechanicUserId),
+ *                  clientId, email, writeJobs, jobsCalendarId, eventHashes, busy.
  */
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { busyFromIcs, normalizeIcsUrl } from "./ics.mjs";
+import * as G from "./googleCal.mjs";
 
 export const HORIZON_DAYS = 35;
 export const MAX_CALENDARS = 5;
@@ -74,8 +78,10 @@ export async function fetchIcs(url, fetchImpl = fetch) {
 /** What the app may see about a stored calendar. The address itself never leaves the server. */
 export function calendarView(c) {
   let hint = null;
-  try { const u = new URL(c.url); hint = `${u.hostname}/…${u.pathname.slice(-6)}`; } catch {}
-  return { calendarId: c.calendarId, provider: c.provider, label: c.label, hint, addedAt: c.addedAt,
+  if (c.kind === "google") hint = c.email || null;
+  else try { const u = new URL(c.url); hint = `${u.hostname}/…${u.pathname.slice(-6)}`; } catch {}
+  return { calendarId: c.calendarId, kind: c.kind || "ical", provider: c.provider, label: c.label, hint, addedAt: c.addedAt,
+    writesJobs: c.kind === "google" ? !!c.writeJobs : false,
     lastSyncAt: c.lastSyncAt || null, lastOkAt: c.lastOkAt || null, lastError: c.lastError || null,
     busyCount: (c.busy || []).length };
 }
@@ -93,9 +99,17 @@ export const ERROR_TEXT = {
   fetch_failed: "We couldn't reach that calendar. We'll retry.",
   redirect_not_allowed: "That calendar sent us somewhere we don't read from.",
   too_many_redirects: "That calendar address loops.",
+  reconnect_needed: "Google disconnected Carsido. Tap Reconnect.",
+  permission_removed: "Carsido no longer has permission. Tap Reconnect.",
+  google_error: "Google had a problem. We'll retry.",
+  code_expired: "That sign-in expired. Try connecting again.",
+  exchange_failed: "Google didn't accept the sign-in. Try again.",
+  no_busy_permission: "Carsido needs permission to see when you're busy. Connect again and leave that box ticked.",
+  no_refresh_token: "Google didn't give lasting access. Try connecting again.",
+  wrong_client: "This app build can't connect Google here.",
 };
 
-export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch }) {
+export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch, env = "dev", kms = null, jobsFor = async () => [], labelsFor = async () => ({}) }) {
   const { GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand, DeleteCommand } = cmd;
 
   async function list(mechanicUserId) {
@@ -113,7 +127,73 @@ export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch }) {
     return out;
   }
 
+  const kctx = (mechanicUserId) => ({ app: "carsido-mechanic-calendar", env, mechanicUserId });
+  const setErr = (c, at, error) => ddb.send(new UpdateCommand({ TableName: T.calendar, Key: { mechanicUserId: c.mechanicUserId, calendarId: c.calendarId },
+    UpdateExpression: "SET lastSyncAt = :t, lastError = :e", ConditionExpression: "attribute_exists(calendarId)",
+    ExpressionAttributeValues: { ":t": at, ":e": error } })).catch(() => {});
+
+  async function accessFor(c) {
+    const refreshToken = await kms.decrypt(c.tokenCt, kctx(c.mechanicUserId));
+    return G.refreshAccess(fetchImpl, { refreshToken, clientId: c.clientId });
+  }
+
+  async function googleSync(c, tz, now) {
+    const at = new Date(now).toISOString();
+    const a = await accessFor(c);
+    if (a.error) { await setErr(c, at, a.error); return { calendarId: c.calendarId, error: a.error }; }
+    const fb = await G.freeBusy(fetchImpl, a.accessToken, now - 86400000, now + HORIZON_DAYS * 86400000);
+    if (fb.error) { await setErr(c, at, fb.error); return { calendarId: c.calendarId, error: fb.error }; }
+    const set = { ":t": at, ":b": fb.busy.slice(0, MAX_BLOCKS) };
+    let expr = "SET lastSyncAt = :t, lastOkAt = :t, busy = :b";
+    let jobsResult = null;
+    if (c.writeJobs) {
+      const cal = await G.ensureJobsCalendar(fetchImpl, a.accessToken, c.jobsCalendarId, tz);
+      if (cal.calendarId) {
+        // A new calendar means none of our events exist there yet.
+        const prev = cal.calendarId === c.jobsCalendarId ? c.eventHashes || {} : {};
+        const jobs = await jobsFor(c.mechanicUserId, new Date(now - 86400000).toISOString(), new Date(now + 90 * 86400000).toISOString());
+        jobsResult = await G.syncJobsToGoogle(fetchImpl, a.accessToken, cal.calendarId, jobs, await labelsFor(), prev, tz);
+        expr += ", jobsCalendarId = :c, eventHashes = :h";
+        set[":c"] = cal.calendarId; set[":h"] = jobsResult.hashes;
+      }
+    }
+    await ddb.send(new UpdateCommand({ TableName: T.calendar, Key: { mechanicUserId: c.mechanicUserId, calendarId: c.calendarId },
+      UpdateExpression: `${expr} REMOVE lastError`, ConditionExpression: "attribute_exists(calendarId)", ExpressionAttributeValues: set })).catch(() => {});
+    return { calendarId: c.calendarId, busy: set[":b"].length, jobs: jobsResult && { written: jobsResult.written, removed: jobsResult.removed, failed: jobsResult.failed } };
+  }
+
+  /** The app finished Google's sign-in: swap the one-time code, keep the refresh token encrypted. */
+  async function connectGoogle(profile, b, now) {
+    const clientId = G.GOOGLE_CLIENTS[env];
+    if (!clientId || b.clientId !== clientId || b.redirectUri !== G.redirectFor(clientId)) return { http: 400, error: "wrong_client", message: ERROR_TEXT.wrong_client };
+    if (typeof b.code !== "string" || typeof b.codeVerifier !== "string" || b.code.length > 2048 || b.codeVerifier.length < 43 || b.codeVerifier.length > 128) return { http: 400, error: "bad_request" };
+    const tok = await G.exchangeCode(fetchImpl, { code: b.code, codeVerifier: b.codeVerifier, clientId, redirectUri: b.redirectUri });
+    if (tok.error) return { http: 400, error: tok.error, message: ERROR_TEXT[tok.error] };
+    const granted = G.grantedScopes(tok.scope);
+    if (!granted.busy) {
+      if (tok.refresh_token) await G.revoke(fetchImpl, tok.refresh_token);
+      return { http: 400, error: "no_busy_permission", message: ERROR_TEXT.no_busy_permission };
+    }
+    if (!tok.refresh_token) return { http: 400, error: "no_refresh_token", message: ERROR_TEXT.no_refresh_token };
+    const claims = G.idTokenClaims(tok.id_token);
+    const calendarId = `google_${String(claims.sub || randomUUID()).replace(/[^A-Za-z0-9]/g, "").slice(0, 40)}`;
+    const existing = await list(profile.mechanicUserId);
+    const same = existing.find((c) => c.calendarId === calendarId);
+    if (!same && existing.length >= MAX_CALENDARS) return { http: 409, error: "too_many_calendars", message: `Up to ${MAX_CALENDARS} calendars.` };
+    const item = { mechanicUserId: profile.mechanicUserId, calendarId, kind: "google", provider: "google",
+      label: "Google Calendar", email: typeof claims.email === "string" ? claims.email.slice(0, 120) : null,
+      clientId, writeJobs: granted.writeJobs, tokenCt: await kms.encrypt(tok.refresh_token, kctx(profile.mechanicUserId)),
+      // Reconnecting the same account keeps our jobs calendar and what we already wrote to it.
+      jobsCalendarId: same?.jobsCalendarId, eventHashes: same?.eventHashes || {},
+      addedAt: same?.addedAt || new Date(now).toISOString(), connectedAt: new Date(now).toISOString(), busy: same?.busy || [] };
+    await ddb.send(new PutCommand({ TableName: T.calendar, Item: item }));
+    await googleSync(item, profile.timeZone || "America/Los_Angeles", now);
+    const fresh = (await list(profile.mechanicUserId)).find((c) => c.calendarId === calendarId) || item;
+    return { calendar: calendarView(fresh) };
+  }
+
   async function syncOne(c, tz, now) {
+    if (c.kind === "google") return googleSync(c, tz, now);
     const got = await fetchIcs(c.url, fetchImpl);
     const at = new Date(now).toISOString();
     if (got.error) {
@@ -165,6 +245,18 @@ export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch }) {
   }
 
   async function remove(mechanicUserId, calendarId) {
+    if (String(calendarId).startsWith("google_")) {
+      const c = (await list(mechanicUserId)).find((x) => x.calendarId === calendarId);
+      if (c?.tokenCt) {
+        // Best effort: take our "Carsido jobs" calendar back out of their account, then revoke.
+        try {
+          const refreshToken = await kms.decrypt(c.tokenCt, kctx(mechanicUserId));
+          const a = await G.refreshAccess(fetchImpl, { refreshToken, clientId: c.clientId });
+          if (a.accessToken && c.jobsCalendarId) await G.deleteCalendar(fetchImpl, a.accessToken, c.jobsCalendarId);
+          await G.revoke(fetchImpl, refreshToken);
+        } catch {}
+      }
+    }
     const r = await ddb.send(new DeleteCommand({ TableName: T.calendar, Key: { mechanicUserId, calendarId }, ReturnValues: "ALL_OLD" }));
     return r.Attributes ? { removed: calendarId } : { http: 404, error: "not_found" };
   }
@@ -188,8 +280,7 @@ export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch }) {
     const due = [];
     let ExclusiveStartKey;
     do {
-      const r = await ddb.send(new ScanCommand({ TableName: T.calendar, ProjectionExpression: "mechanicUserId, calendarId, #u, lastSyncAt",
-        ExpressionAttributeNames: { "#u": "url" }, ExclusiveStartKey }));
+      const r = await ddb.send(new ScanCommand({ TableName: T.calendar, ExclusiveStartKey }));
       for (const c of r.Items || []) if (!c.lastSyncAt || now - Date.parse(c.lastSyncAt) >= (SYNC_EVERY_MINUTES - 1) * MIN) due.push(c);
       ExclusiveStartKey = r.LastEvaluatedKey;
     } while (ExclusiveStartKey);
@@ -226,5 +317,5 @@ export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch }) {
     return timingSafeEqual(Buffer.from(want), Buffer.from(token));
   }
 
-  return { list, busyFor, add, remove, syncMine, sweep, feedToken, checkFeedToken, syncOne };
+  return { list, busyFor, add, remove, syncMine, sweep, feedToken, checkFeedToken, syncOne, connectGoogle };
 }

@@ -10,6 +10,7 @@
  *        update-settings | set-taking-jobs | update-location | set-capabilities | choose-plan
  *        | register-device | unregister-device
  *        | add-calendar | remove-calendar | sync-calendars | calendar-feed-link {rotate?}
+ *        | connect-google {code, codeVerifier, clientId, redirectUri}
  *   GET  /MechanicCalendar?m=&t=             PUBLIC, token-checked. The mechanic's Carsido jobs as an
  *                                            iCal feed their own calendar app subscribes to.
  *   GET  /MechanicJobs?masterMechanicId=&from=&to=   COGNITO. My open offers + my jobs.
@@ -46,6 +47,7 @@ import {
   DynamoDBDocumentClient, DeleteCommand, GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { makeCalendars, calendarView } from "./calendarStore.mjs";
+import { KMSClient, EncryptCommand, DecryptCommand } from "@aws-sdk/client-kms";
 import { jobsToIcs } from "./ics.mjs";
 import { verifiedCaller, envFromContext } from "./mechanicAuth.mjs";
 import { loadConfig, loadAll, putConfig, validateConfig, getConfigVersion } from "./config.mjs";
@@ -74,6 +76,7 @@ const tables = (context) => {
     rating: `CarsidoMechanicRating${s}`,
     customer: `CarsidoMechanicCustomer${s}`,
     calendar: `CarsidoMechanicCalendar${s}`,
+    env: envFromContext(context),
     userShop: `ZoooomMechanicUserShop${s}`,
   };
 };
@@ -90,8 +93,36 @@ const str = (v, max = 120) => (typeof v === "string" ? v.slice(0, max).trim() : 
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
-const calendarsFor = (T) => makeCalendars({ ddb, T,
-  cmd: { GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand, DeleteCommand } });
+const kmsClient = new KMSClient({ region: REGION });
+/** Refresh tokens are encrypted with the env's own key and bound to app/env/mechanic. */
+const kmsFor = (env) => ({
+  encrypt: async (plaintext, ctx) => Buffer.from((await kmsClient.send(new EncryptCommand({
+    KeyId: `alias/carsido-mechanic-calendar-${env}`, Plaintext: Buffer.from(plaintext, "utf8"), EncryptionContext: ctx }))).CiphertextBlob).toString("base64"),
+  decrypt: async (b64, ctx) => Buffer.from((await kmsClient.send(new DecryptCommand({
+    CiphertextBlob: Buffer.from(b64, "base64"), EncryptionContext: ctx }))).Plaintext).toString("utf8"),
+});
+
+/** Every job (cancelled included, so a calendar can take them out) in a window. */
+async function allJobsBetween(T, mechanicUserId, fromIso, toIso) {
+  const out = [];
+  let ExclusiveStartKey;
+  do {
+    const r = await ddb.send(new QueryCommand({ TableName: T.job, IndexName: "MechanicStartIndex",
+      KeyConditionExpression: "mechanicUserId = :m AND startAt BETWEEN :a AND :b",
+      ExpressionAttributeValues: { ":m": mechanicUserId, ":a": fromIso, ":b": toIso }, ExclusiveStartKey }));
+    out.push(...(r.Items || []));
+    ExclusiveStartKey = r.LastEvaluatedKey;
+  } while (ExclusiveStartKey);
+  return out;
+}
+async function serviceLabels(T) {
+  const { services } = await loadAll(ddb, T.config, ["services"]);
+  return Object.fromEntries(Object.entries(services.value).map(([k, v]) => [k, v.label]));
+}
+
+const calendarsFor = (T) => makeCalendars({ ddb, T, env: T.env, kms: kmsFor(T.env),
+  cmd: { GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand, DeleteCommand },
+  jobsFor: (id, a, b) => allJobsBetween(T, id, a, b), labelsFor: () => serviceLabels(T) });
 
 /** The subscribe link for this gateway + stage. webcal:// opens "Subscribe" on iPhone and Mac. */
 function feedLinks(event, mechanicUserId, token) {
@@ -365,7 +396,7 @@ async function settings(event, context, T, now) {
     return reply(200, { profile: profileView(p), plan: await planFor(T, p, now) });
   }
 
-  if (["add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link"].includes(action)) {
+  if (["add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link", "connect-google"].includes(action)) {
     const p0 = await getProfile(T, caller.userId);
     if (!p0) return reply(409, { error: "finish_setup_first" });
     const cals = calendarsFor(T);
@@ -373,12 +404,14 @@ async function settings(event, context, T, now) {
     if (action === "add-calendar") r = await cals.add(p0, str(body.url, 2000), str(body.label, 40), now);
     else if (action === "remove-calendar") r = await cals.remove(caller.userId, str(body.calendarId, 80));
     else if (action === "sync-calendars") r = await cals.syncMine(p0, now);
+    else if (action === "connect-google") r = await cals.connectGoogle(p0, { code: body.code, codeVerifier: body.codeVerifier,
+      clientId: str(body.clientId, 200), redirectUri: str(body.redirectUri, 300) }, now);
     else r = { calendarFeed: feedLinks(event, caller.userId, await cals.feedToken(caller.userId, { rotate: body.rotate === true }, now)) };
     const { http = 200, ...rest } = r;
     return reply(http, rest);
   }
 
-  return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan", "register-device", "unregister-device", "add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link"] });
+  return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan", "register-device", "unregister-device", "add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link", "connect-google"] });
 }
 
 // ── HTTP: /MechanicCalendar (public, token-checked) ─────────────────────────
@@ -388,18 +421,8 @@ async function calendarFeed(event, T, now) {
   // Same answer for "no such mechanic" and "wrong token": nothing to probe.
   if (!(await calendarsFor(T).checkFeedToken(id, token))) return { statusCode: 404, headers: { "Content-Type": "text/plain" }, body: "Not found" };
   const from = new Date(now - 30 * 86400000).toISOString(), to = new Date(now + 90 * 86400000).toISOString();
-  const jobs = [];
-  let ExclusiveStartKey;
-  do {
-    const r = await ddb.send(new QueryCommand({ TableName: T.job, IndexName: "MechanicStartIndex",
-      KeyConditionExpression: "mechanicUserId = :m AND startAt BETWEEN :a AND :b",
-      ExpressionAttributeValues: { ":m": id, ":a": from, ":b": to }, ExclusiveStartKey }));
-    jobs.push(...(r.Items || []));
-    ExclusiveStartKey = r.LastEvaluatedKey;
-  } while (ExclusiveStartKey);
-  const { services } = await loadAll(ddb, T.config, ["services"]);
-  const labels = Object.fromEntries(Object.entries(services.value).map(([k, v]) => [k, v.label]));
-  return { statusCode: 200, body: jobsToIcs(jobs, labels, { now }),
+  const jobs = await allJobsBetween(T, id, from, to);
+  return { statusCode: 200, body: jobsToIcs(jobs, await serviceLabels(T), { now }),
     headers: { "Content-Type": "text/calendar; charset=utf-8", "Cache-Control": "private, max-age=300", "Content-Disposition": 'inline; filename="carsido-jobs.ics"' } };
 }
 

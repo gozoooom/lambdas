@@ -92,6 +92,10 @@ export function makeIdentity({ ddb, T, loadAll, getProfile, refresh, cmd }) {
 
   async function run(p, b, now) {
     if (!mine(p, b.verificationId)) return { http: 409, error: "start_identity_check_first" };
+    // An opened-but-unfinished face check is a MISSING STEP, not a failure. ZoooomKycRun
+    // (shared with customers) treats it as failed, so check the session first.
+    const live = await livenessState(p.mechanicUserId, b.verificationId);
+    if (live === "unfinished") return { http: 400, error: "missing_steps", missing: ["LIVENESS"], code: "LIVENESS_REQUIRED" };
     const r = await kyc("ZoooomKycRun", p.mechanicUserId, { verificationId: b.verificationId, resource: "/v1/sessions/{verificationId}/run" });
     if (r.status === 400) return { http: 400, error: "missing_steps", missing: r.body.missing || null, code: r.body.code || null };
     if (r.status !== 200 || !r.body.decision) return { http: 502, error: "kyc_run_failed" };
@@ -114,6 +118,19 @@ export function makeIdentity({ ddb, T, loadAll, getProfile, refresh, cmd }) {
   }
 
   /** Keep the liveness reference frame (privately) so we can offer it as the profile photo. */
+/** "none" (never opened), "unfinished" (opened, not completed) or "done". Unknown → "done" (let KycRun decide). */
+  async function livenessState(sub, verificationId) {
+    try {
+      const s = (await ddb.send(new GetCommand({ TableName: kycTable, Key: { pk: `${KYC_TENANT}#${sub}`, sk: `vfy#${verificationId}` } }))).Item;
+      if (!s?.livenessSessionId) return "none";
+      const lr = await rek.send(new GetFaceLivenessSessionResultsCommand({ SessionId: s.livenessSessionId }));
+      return lr.Status === "CREATED" || lr.Status === "IN_PROGRESS" ? "unfinished" : "done";
+    } catch (e) {
+      console.log(JSON.stringify({ kyc: "liveness_state_unknown", error: e.name }));
+      return "done";
+    }
+  }
+
   async function keepVerificationPhoto(sub, verificationId, now) {
     try {
       const s = (await ddb.send(new GetCommand({ TableName: kycTable, Key: { pk: `${KYC_TENANT}#${sub}`, sk: `vfy#${verificationId}` } }))).Item;

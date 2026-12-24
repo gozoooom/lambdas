@@ -164,10 +164,10 @@ export function parseAccept(body) {
 export function acceptanceRow({ side, caller, fields, event, now }) {
   const acceptedAt = now.toISOString();
   const identity = event?.requestContext?.identity || {};
-  // Requests through the carumas same-origin proxy arrive from the Amplify server, so the
+  // Requests through the Carsido web (carumas repo) same-origin proxy arrive from the Amplify server, so the
   // gateway's sourceIp is the server. The proxy reports the browser's address and agent in
   // x-carsido-client-ip / x-carsido-user-agent; they are kept as reported, next to sourceIp.
-  const viaProxy = header(event, "x-carsido-proxy") === "carumas";
+  const viaProxy = header(event, "x-carsido-proxy") === "carsido-web";
   const clientIp = viaProxy ? header(event, "x-carsido-client-ip").split(",")[0].trim().slice(0, 64) : "";
   const ua = (viaProxy && header(event, "x-carsido-user-agent")) || identity.userAgent || header(event, "user-agent") || "";
   const accLang = header(event, "accept-language").split(",")[0].split(";")[0].trim();
@@ -183,7 +183,7 @@ export function acceptanceRow({ side, caller, fields, event, now }) {
     acceptedAt,
     ip: (clientIp || identity.sourceIp || "").slice(0, 64) || null,
     sourceIp: identity.sourceIp || null,
-    ipReportedBy: clientIp ? "carumas-proxy" : "gateway",
+    ipReportedBy: clientIp ? "web-proxy" : "gateway",
     userAgent: String(ua).slice(0, 400) || null,
     appSurface: fields.appSurface,
     locale,

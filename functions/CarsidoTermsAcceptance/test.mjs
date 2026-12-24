@@ -83,7 +83,7 @@ test("status before/after, exact log row, idempotent repeat", async () => {
   assert.equal(r.body.required[0].draft, true);
 
   r = parse(await handle(ev("/TermsAccept", "POST", claims(CUST), { documentType: "customer-terms", version: "2027-01-draft", locale: "en-US" },
-    { "X-Carsido-Proxy": "carumas", "x-carsido-client-ip": "198.51.100.7, 10.0.0.1", "x-carsido-user-agent": "Mozilla/5.0 Test" }), DEV_CTX, store, { now, env: {} }));
+    { "X-Carsido-Proxy": "carsido-web", "x-carsido-client-ip": "198.51.100.7, 10.0.0.1", "x-carsido-user-agent": "Mozilla/5.0 Test" }), DEV_CTX, store, { now, env: {} }));
   assert.equal(r.status, 201);
   assert.equal(r.body.status.accepted, true);
   assert.equal(store.rows.length, 1);
@@ -93,7 +93,7 @@ test("status before/after, exact log row, idempotent repeat", async () => {
   assert.match(row.acceptedAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
   assert.equal(row.ip, "198.51.100.7");
   assert.equal(row.sourceIp, "203.0.113.9");
-  assert.equal(row.ipReportedBy, "carumas-proxy");
+  assert.equal(row.ipReportedBy, "web-proxy");
   assert.equal(row.userAgent, "Mozilla/5.0 Test");
   assert.equal(row.appSurface, "web");
   assert.equal(row.locale, "en-US");

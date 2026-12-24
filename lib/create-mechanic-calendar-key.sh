@@ -4,7 +4,7 @@
 #
 # KMS key alias/carsido-mechanic-calendar-<env>: encrypts mechanics' Google/Microsoft
 # calendar refresh tokens (CarsidoMechanicCalendar_<env>). One key PER ENV.
-# Key policy, not IAM: the function's role (basic-user-role) is granted Encrypt/Decrypt
+# Key policy, not IAM: the function's role (CarsidoMechanicEngineRole, lib/create-mechanic-engine-role.sh) is granted Encrypt/Decrypt
 # directly, and ONLY with the encryption context app=carsido-mechanic-calendar,env=<env>
 # (the code also binds mechanicUserId). Everyone else is denied Decrypt. Rotation on.
 # Idempotent: re-running re-applies the policy.
@@ -12,7 +12,7 @@ set -euo pipefail
 REGION="${AWS_REGION:-us-west-2}"; ACCT=754623618539
 ENV="${1:-dev}"; case "$ENV" in dev|staging|prod) ;; *) echo "dev|staging|prod"; exit 1;; esac
 ALIAS="alias/carsido-mechanic-calendar-${ENV}"
-ROLE="arn:aws:iam::${ACCT}:role/basic-user-role"
+ROLE="arn:aws:iam::${ACCT}:role/CarsidoMechanicEngineRole"
 POLICY=$(cat <<JSON
 {"Version":"2012-10-17","Id":"carsido-mechanic-calendar-${ENV}","Statement":[
  {"Sid":"AccountAdmin","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::${ACCT}:root"},"Action":["kms:Create*","kms:Describe*","kms:Enable*","kms:List*","kms:Put*","kms:Update*","kms:Revoke*","kms:Disable*","kms:Get*","kms:Delete*","kms:TagResource","kms:UntagResource","kms:ScheduleKeyDeletion","kms:CancelKeyDeletion"],"Resource":"*"},

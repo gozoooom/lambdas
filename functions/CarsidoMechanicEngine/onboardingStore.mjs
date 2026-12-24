@@ -226,7 +226,9 @@ export function makeOnboarding({ ddb, T, loadAll, getProfile, cmd }) {
         howToEarn: rule?.licenseState ? "license_verified" : "first_paid_job",
       },
       kyc: {
-        status: p.kyc?.status || (p.kycSkippedAt ? "skipped" : "not_started"),
+        // A skip is newer than any KYC activity (setKyc clears it), so it wins unless VERIFIED.
+        status: p.kycSkippedAt && p.kyc?.status !== "VERIFIED" ? "skipped" : p.kyc?.status || "not_started",
+        needsIdentity: p.kyc?.status !== "VERIFIED",
         name: p.kyc?.status === "VERIFIED" || p.kyc?.status === "REVIEW" ? p.kyc.name || null : null,
         verificationId: p.kyc?.status === "started" ? p.kyc.verificationId : null,
         skippedAt: p.kycSkippedAt || null,

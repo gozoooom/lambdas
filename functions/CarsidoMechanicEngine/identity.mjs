@@ -59,7 +59,8 @@ export function makeIdentity({ ddb, T, loadAll, getProfile, refresh, cmd }) {
   }
 
   const setKyc = (sub, kycRow) => ddb.send(new UpdateCommand({ TableName: T.profile, Key: { mechanicUserId: sub },
-    UpdateExpression: "SET kyc = :k, updatedAt = :now", ExpressionAttributeValues: { ":k": kycRow, ":now": kycRow.updatedAt } }));
+    // Any new ID-check activity cancels an earlier skip.
+    UpdateExpression: "SET kyc = :k, updatedAt = :now REMOVE kycSkippedAt", ExpressionAttributeValues: { ":k": kycRow, ":now": kycRow.updatedAt } }));
 
   async function start(p, now) {
     if (p.kyc?.status === "VERIFIED") return { http: 409, error: "already_verified" };

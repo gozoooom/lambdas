@@ -509,6 +509,11 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     const amount = toUsd(pi.amount_received || pi.amount);
     const already = kind === "service" ? row.payment?.status === "charged" || row.payment?.status?.includes?.("refunded") : row.payment?.lateFee?.status === "charged";
     if (already) return { status: "charged", idempotent: true, amount, paymentIntentId: pi.id };
+    // Single flight: the inline path and the payment_intent.succeeded webhook can arrive together.
+    try {
+      await ddb.send(new UpdateCommand({ TableName: T.payment, Key: { pk: `req#${requestId}`, sk }, UpdateExpression: "SET finalizingAt = :n",
+        ConditionExpression: "attribute_not_exists(finalizingAt) OR finalizingAt < :stale", ExpressionAttributeValues: { ":n": iso(now), ":stale": iso(now - 120000) } }));
+    } catch (e) { if (ccf(e)) return { status: "charged", idempotent: true, amount, paymentIntentId: pi.id }; throw e; }
     const c = await cfg();
     let chargeCard = card || (claim?.card) || row.payment?.card || null;
     if (!chargeCard && typeof pi.payment_method === "string" && acctId) { // webhook can win the race against the inline path
@@ -868,7 +873,12 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
         const pm = TEST_CARDS[b.card || "visa"];
         if (!pm) return { error: "card: visa | auth_required | auth_on_setup | decline" };
         let si;
-        try {
+        if (b.card === "auth_required") {
+          // Off-session auth test: attach without a SetupIntent (setup would demand 3DS first), so the charge asks for it.
+          const pmo = await stripe(c).post(`/v1/payment_methods/${pm}/attach`, { customer: row.stripeCustomerId }).catch((e) => ({ error: e.code || e.message }));
+          if (pmo.error) return { error: pmo.error };
+          si = { status: "succeeded", payment_method: pmo.id };
+        } else try {
           si = await stripe(c).post("/v1/setup_intents", { customer: row.stripeCustomerId, payment_method: pm, confirm: true, usage: "off_session", payment_method_types: ["card"],
             return_url: returnUrl("fixture"), metadata: { carsidoUserId: id, env, fixture: "true" } });
         } catch (e) { return { error: e.code || e.message }; }

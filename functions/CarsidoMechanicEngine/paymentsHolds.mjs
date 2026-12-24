@@ -524,6 +524,8 @@ export function makeHolds(x) {
         }
       }
       for (const id of plan.cancels) { const h = pre.holds.find((y) => y.id === id); if (await cancelPi(c, acctId, id, "abandoned")) h.status = "released"; }
+      // Holds that never authorized (failed / waiting for 3-D Secure) are cancelled: the rest is charged off-session.
+      for (const h of pre.holds) if (["failed", "requires_action"].includes(h.status) && h.id && await cancelPi(c, h.acct, h.id, "abandoned")) h.status = "released";
       const capturedCents = parts.reduce((s, p) => s + p.cents, 0);
       pre = await setPre(row.requestId, { holds: pre.holds, state: capturedCents ? "captured" : pre.state, capturedCents, releaseAt: null, nextRetryAt: null, deltaRetryAt: null, deltaFailure: null });
       await clearFail(row.customerUserId, row.requestId);

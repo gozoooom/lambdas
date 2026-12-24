@@ -8,6 +8,8 @@ shared fully-onboarded TEST fixture account (payments-dev-fixture), because Stri
 cannot be automated (hCaptcha). Customers: throwaway users in the customer dev pool (@e2e.carsido.com).
 Coverage: ca-bay-area ON for the run, restored (all OFF) at the end. Every row + Stripe customer it creates is
 deleted. The platform test balance is topped up with a bypass-pending test charge so voucher top-up transfers work.
+Round 5 (card holds, automatic retries, alerts): payments config v2 on dev has preauth / retry / alerts ON. The
+injected-clock parts use the direct action payments-sweep {now, requestIds} (only this run's rows).
 
   python3 e2e/service_payments_e2e.py
 """
@@ -120,8 +122,17 @@ def save_card(tok, pm):
     return s, si, conf
 
 def pis_for(acct, rid):
-    out = stripe("GET", "/v1/payment_intents", {"limit": 50}, account=acct).get("data", [])
+    out = stripe("GET", "/v1/payment_intents", {"limit": 100}, account=acct).get("data", [])
     return [p for p in out if p.get("metadata", {}).get("carsidoRequestId") == rid]
+def holds_of(acct, rid, kind=None):
+    return sorted([p for p in pis_for(acct, rid) if p["metadata"].get("kind") == "hold" and (not kind or p["metadata"].get("holdKind") == kind)], key=lambda p: p["created"])
+def pay_sweep(now_iso, *rids): return invoke({"action": "payments-sweep", "now": now_iso, "requestIds": list(rids)})
+def plus(iso, **kw): return (dt.datetime.fromisoformat(iso.replace("Z", "+00:00")) + dt.timedelta(**kw)).isoformat().replace("+00:00", "Z")
+def job_view(jid):
+    s, r = mget(); return next((j for j in r.get("jobs", []) if j.get("jobId") == jid), {})
+def alerts_for(rid, kind):
+    return [a for a in tbl("CarsidoServicePayment").query(KeyConditionExpression=Key("pk").eq("alert"))["Items"] if (a.get("data") or {}).get("requestId") == rid and a.get("kind") == kind]
+def pre_of(rid): return tbl("CarsidoServicePayment").get_item(Key={"pk": f"req#{rid}", "sk": "preauth"}).get("Item") or {}
 
 def run_job(jid):
     for st in ("en_route", "arrived", "in_progress"):
@@ -262,12 +273,23 @@ try:
     ok("Connect-ready mechanic accepts -> booked", s == 200 and r.get("status") == "booked", (s, r))
     s, d = detail(ATOK, RID1); rq = d.get("request", {})
     bb = rq.get("bill") or {}
-    ok("booked: bill recomputed on the mechanic's account (tax calculated; CA repair labor exempt -> $0), payment card_saved",
-       bb.get("stage") == "booking" and bb.get("taxStatus") == "calculated" and rq.get("payment", {}).get("status") == "card_saved" and "noPaymentTaken" not in rq, (bb, rq.get("payment")))
+    ok("booked: bill recomputed on the mechanic's account (tax calculated; CA repair labor exempt -> $0)",
+       bb.get("stage") == "booking" and bb.get("taxStatus") == "calculated" and "noPaymentTaken" not in rq, (bb, rq.get("payment")))
+    hp = holds_of(ACCT, RID1, "primary")
+    ph = rq.get("payment", {}).get("hold") or {}
+    ok("visit in 2 days -> card HOLD at booking: manual-capture PI on the mechanic's account (requires_capture) for the bill total",
+       len(hp) == 1 and hp[0]["status"] == "requires_capture" and hp[0]["capture_method"] == "manual" and hp[0]["amount"] == round(bb.get("total", 0) * 100)
+       and hp[0].get("application_fee_amount") is not None, [(p["id"], p["status"], p["amount"], p.get("application_fee_amount")) for p in hp])
+    ok("detail: payment.status authorized, payment.hold {status: held, amount, expiresAt}", rq.get("payment", {}).get("status") == "authorized" and ph.get("status") == "held"
+       and ph.get("amount") == bb.get("total") and ph.get("expiresAt"), rq.get("payment"))
+    ok("mechanic job view: paymentSecured true", job_view(JOB1).get("paymentSecured") is True, job_view(JOB1).get("paymentSecured"))
     run_job(JOB1)
     s, r = mjobs(action="request-change", jobId=JOB1, lines=[{"label": "Oil filter + oil", "kind": "parts", "amount": 40}], note="Synthetic oil")
     s, r = svc(ATOK, action="approve-change", requestId=RID1, changeVersion=1, approve=True)
     ok("customer approves $40 of parts", s == 200 and r["request"]["pricing"]["subtotal"] == 125, r.get("request", {}).get("pricing"))
+    hd = holds_of(ACCT, RID1, "delta")
+    ok("approved extra work -> its OWN manual-capture hold for the difference (second PI, requires_capture)",
+       len(hd) == 1 and hd[0]["status"] == "requires_capture" and hd[0]["amount"] > 4000, [(p["id"], p["status"], p["amount"]) for p in hd])
     s, r = mjobs(action="job-status", jobId=JOB1, status="completed")
     ok("job completed", s == 200 and r.get("status") == "completed", (s, r))
     s, d = detail(ATOK, RID1); rq = d["request"]; fb = rq.get("bill") or {}; fk = {l["kind"]: l for l in fb.get("lines", [])}
@@ -276,13 +298,15 @@ try:
        and abs(sum(l["amount"] for l in fb["lines"] if not l.get("coveredByCarsido")) - fb["total"]) < 0.005, fb)
     ok("payment charged, amount = bill total, card visa 4242", rq.get("payment", {}).get("status") == "charged" and rq["payment"]["amount"] == fb.get("total")
        and rq["payment"].get("card", {}).get("last4") == "4242", rq.get("payment"))
-    pis = pis_for(ACCT, RID1)
-    ok("Stripe: exactly ONE PaymentIntent for the request, ON the mechanic's connected account, succeeded",
-       len(pis) == 1 and pis[0]["status"] == "succeeded" and pis[0]["amount"] == round(fb["total"] * 100), [(p["id"], p["status"], p["amount"]) for p in pis])
+    pis = sorted(pis_for(ACCT, RID1), key=lambda p: p["created"])
+    ok("completion CAPTURES the holds (primary + extra work): 2 PIs, both succeeded, captured <= held, sum = final total, no extra charge",
+       len(pis) == 2 and all(p["status"] == "succeeded" and p["metadata"].get("kind") == "hold" and p["amount_received"] <= p["amount"] for p in pis)
+       and sum(p["amount_received"] for p in pis) == round(fb["total"] * 100), [(p["id"], p["status"], p["amount"], p.get("amount_received")) for p in pis])
+    ok("detail: payment.hold captured", (rq.get("payment", {}).get("hold") or {}).get("status") == "captured", rq.get("payment", {}).get("hold"))
     st = invoke({"action": "payments-get", "requestId": RID1})
     split = (st.get("internal") or {}).get("split") or {}
-    ok("application fee matches config: booking $3 + Starter $5 per job - $25 voucher < 0 -> fee $0 + platform transfer $17",
-       pis and (pis[0].get("application_fee_amount") or 0) == round(split.get("applicationFee", -1) * 100) == 0 and split.get("transfer") == 17, (pis[0].get("application_fee_amount") if pis else None, split))
+    ok("application fee matches config: booking $3 + Starter $5 per job - $25 voucher < 0 -> fee $0 on capture + platform transfer $17",
+       pis and sum(p.get("application_fee_amount") or 0 for p in pis) == round(split.get("applicationFee", -1) * 100) == 0 and split.get("transfer") == 17, ([p.get("application_fee_amount") for p in pis], split))
     trs = stripe("GET", "/v1/transfers", {"destination": ACCT, "transfer_group": RID1, "limit": 5}).get("data", [])
     ok("Stripe: one platform -> connected-account transfer of $17 (voucher minus Carsido's fees), mechanic made whole",
        len(trs) == 1 and trs[0]["amount"] == 1700, [(t["id"], t["amount"]) for t in trs])
@@ -290,7 +314,7 @@ try:
        abs(split.get("mechanicNet", 0) - (125 + fb["tax"] + fk["card_fee"]["amount"] - 5)) < 0.005, split)
     s, r = mjobs(action="job-status", jobId=JOB1, status="completed")
     time.sleep(1)
-    ok("repeated 'completed' -> idempotent, still ONE PaymentIntent", s == 200 and r.get("idempotent") and len(pis_for(ACCT, RID1)) == 1, (s, r))
+    ok("repeated 'completed' -> idempotent, still the same 2 PaymentIntents", s == 200 and r.get("idempotent") and len(pis_for(ACCT, RID1)) == 2, (s, r))
     ok("audit trail: charged event with amount + fee + transfer", any(e.get("kind") == "charged" for e in st.get("events", [])), st.get("events"))
 
     # ── 4. staff refund (direct-invoke = what ZoooomInternalServicePayments forwards) ──
@@ -305,15 +329,15 @@ try:
     ok("refund above what is left -> state_changed (409 at the staff API)", r2.get("error") == "state_changed", r2)
     r = invoke({"action": "payments-refund", "requestId": RID1, "note": "e2e refund the rest", "by": "staff:e2e@carsido.com"})
     st = invoke({"action": "payments-get", "requestId": RID1})
-    refs = stripe("GET", "/v1/refunds", {"payment_intent": pis[0]["id"]}, account=ACCT).get("data", []) if pis else []
-    ok("refund the rest -> refunded; Stripe shows 2 refunds on the connected account summing to the charge",
-       r.get("ok") and st["payment"]["status"] == "refunded" and len(refs) == 2 and sum(x["amount"] for x in refs) == pis[0]["amount"], (r, [x["amount"] for x in refs]))
+    refs = [x for p in pis for x in stripe("GET", "/v1/refunds", {"payment_intent": p["id"]}, account=ACCT).get("data", [])]
+    ok("refund the rest -> refunded; Stripe refunds across BOTH captured PIs sum to the charge",
+       r.get("ok") and st["payment"]["status"] == "refunded" and len(refs) >= 2 and sum(x["amount"] for x in refs) == sum(p["amount_received"] for p in pis), (r, [x["amount"] for x in refs]))
     ok("staff view: request + bill + payment{cardBrand, cardLast4, amountCharged, amountRefunded, refunds[{amount, at, by, note}]}",
        st.get("request", {}).get("customerName") == "Avery" and st.get("bill", {}).get("lines") and st["payment"]["cardLast4"] == "4242"
        and st["payment"]["amountRefunded"] == st["payment"]["amountCharged"] and len(st["payment"]["refunds"]) == 2
        and all(x["by"] == "staff:e2e@carsido.com" and x["note"] for x in st["payment"]["refunds"]), st.get("payment"))
     pi_now = stripe("GET", f"/v1/payment_intents/{pis[0]['id']}", {}, account=ACCT) if pis else {}
-    ok("PaymentIntent still carries application fee $0 later (no platform pricing scheme fee applied)", pi_now.get("application_fee_amount") == 0, pi_now.get("application_fee_amount"))
+    ok("captured PaymentIntent still carries application fee $0 later (no platform pricing scheme fee applied)", pi_now.get("application_fee_amount") == 0, pi_now.get("application_fee_amount"))
     s, d = detail(ATOK, RID1)
     ok("customer sees payment refunded", d["request"]["payment"]["status"] == "refunded", d["request"].get("payment"))
 
@@ -354,33 +378,64 @@ try:
         lf = (rq.get("payment") or {}).get("lateFee") or {}
         if lf.get("status") == "charged" and len(pis_for(ACCT, RID2)) >= 1: break
     pl = pis_for(ACCT, RID2)
-    ok("confirmed late cancel -> late fee $74.50 charged on the mechanic's connected account (one PI, no app fee)",
-       s == 200 and rq.get("status") == "cancelled" and lf.get("status") == "charged" and lf.get("amount") == 74.5
-       and len(pl) == 1 and pl[0]["amount"] == 7450 and pl[0]["metadata"].get("kind") == "late_fee" and not pl[0].get("application_fee_amount"), (s, rq.get("status"), lf, [(p["amount"], p["status"], p["metadata"].get("kind"), p.get("application_fee_amount")) for p in pl]))
+    ok("confirmed late cancel -> late fee $74.50 CAPTURED FROM THE HOLD (partial capture, rest released; one PI, no app fee)",
+       s == 200 and rq.get("status") == "cancelled" and lf.get("status") == "charged" and lf.get("amount") == 74.5 and lf.get("fromHold")
+       and len(pl) == 1 and pl[0]["metadata"].get("kind") == "hold" and pl[0]["status"] == "succeeded" and pl[0]["amount_received"] == 7450 and pl[0]["amount"] > 7450
+       and not pl[0].get("application_fee_amount"), (s, rq.get("status"), lf, [(p["amount"], p.get("amount_received"), p["status"], p["metadata"].get("kind"), p.get("application_fee_amount")) for p in pl]))
     again = invoke({"action": "payments-charge-late-fee", "requestId": RID2, "reason": "late_cancel"})
     ok("late fee is idempotent per request (repeat -> same result, still one PI)", again.get("idempotent") and len(pis_for(ACCT, RID2)) == 1, again)
 
-    # ── 6. declined card -> failed -> customer retries with a good card ───────
+    # ── 6. card that attaches but fails (4000 0000 0000 0341): delta hold fails, rest above the hold fails -> automatic retries ──
     CEMAIL, CTOK = make_customer("c", "Casey"); C = sub_of(CTOK)
-    fc = invoke({"action": "payments-dev-fixture", "customerUserId": C, "card": "decline"})
+    invoke({"action": "payments-dev-fixture", "customerUserId": C, "card": "visa"})
     created["stripeCustomers"].add(tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{C}", "sk": "stripe"})["Item"]["stripeCustomerId"])
     pin_classes()
     s, r = svc(CTOK, action="submit", idempotencyKey=f"e2e-{TS}-inst-c", draft=draft(vehicle={"year": 2017, "make": "Mazda", "model": "3"},
                windowStart=at_local(2, "12:30"), windowEnd=at_local(2, "16:30"), useVoucher=False))
     RID3 = r.get("requestId"); created["requests"].add(RID3)
     s, r = mjobs(action="accept-offer", requestId=RID3); J3 = (r.get("job") or {}).get("jobId"); created["jobs"].add(J3)
-    run_job(J3); mjobs(action="job-status", jobId=J3, status="completed")
+    ok("C booked with visa 4242 -> hold placed", len(holds_of(ACCT, RID3, "primary")) == 1 and holds_of(ACCT, RID3, "primary")[0]["status"] == "requires_capture", (s, r))
+    fc = invoke({"action": "payments-dev-fixture", "customerUserId": C, "card": "decline"})  # default card is now 4000 0000 0000 0341
+    run_job(J3)
+    mjobs(action="request-change", jobId=J3, lines=[{"label": "Brake pads + rotors", "kind": "parts", "amount": 400}], note="Worn to metal")
+    s, r = svc(CTOK, action="approve-change", requestId=RID3, changeVersion=1, approve=True)
+    p3 = r.get("request", {}).get("payment", {})
+    ok("extra-work hold with the 0341 card fails -> payment.status auth_failed (fix-card prompt), the main hold stays held",
+       s == 200 and p3.get("status") == "auth_failed" and p3.get("holdProblem") and (p3.get("hold") or {}).get("status") == "held", p3)
+    mjobs(action="job-status", jobId=J3, status="completed")
     s, d = detail(CTOK, RID3); p3 = d["request"].get("payment", {})
-    ok("card that attaches but declines (4000 0000 0000 0341) -> payment failed, friendly reason", p3.get("status") == "failed" and p3.get("failureMessage"), p3)
-    save_card(CTOK, "pm_card_visa")
-    cards_c = http("GET", "/ServicePayments", None, CTOK)[1].get("cards", [])
-    pay(CTOK, action="set-default", paymentMethodId=next(c["id"] for c in cards_c if c["last4"] == "4242"))
+    ok("completion: main hold captured, the amount above it charged off-session with 0341 -> failed, retry {attempt 0, nextAt +1 h}",
+       p3.get("status") == "failed" and p3.get("failureMessage") and (p3.get("retry") or {}).get("attempt") == 0 and (p3.get("retry") or {}).get("nextAt")
+       and holds_of(ACCT, RID3, "primary")[0]["status"] == "succeeded", p3)
+    charge3 = tbl("CarsidoServicePayment").get_item(Key={"pk": f"req#{RID3}", "sk": "charge"})["Item"]
+    first = charge3.get("firstFailedAt")
+    ok("delta hold that never authorized was cancelled (not left dangling)", all(p["status"] == "canceled" for p in holds_of(ACCT, RID3, "delta")), [(p["id"], p["status"]) for p in holds_of(ACCT, RID3, "delta")])
+    r = pay_sweep(plus(first, minutes=30), RID3)
+    ok("sweep before the first retry time does nothing", detail(CTOK, RID3)[1]["request"]["payment"]["retry"]["attempt"] == 0, r)
+    for h, nxt in ((1, 24), (24, 72)):
+        pay_sweep(plus(first, hours=h, minutes=1), RID3)
+        p3 = detail(CTOK, RID3)[1]["request"]["payment"]
+        ok(f"automatic retry at +{h} h (fresh clone of the current default card) fails -> next at +{nxt} h",
+           p3.get("status") == "failed" and p3.get("retry", {}).get("nextAt", "")[:16] == plus(first, hours=nxt)[:16], p3.get("retry"))
+    pay_sweep(plus(first, hours=72, minutes=1), RID3)
+    p3 = detail(CTOK, RID3)[1]["request"]["payment"]
+    ok("last retry (+72 h) fails -> payment.status failed_final, no next retry", p3.get("status") == "failed_final" and not p3.get("retry", {}).get("nextAt") and p3["retry"]["attempt"] == 3, p3)
+    al = alerts_for(RID3, "failed_final")
+    ok("staff alert for failed_final recorded: email to support@carsido.com sent (Slack: no channel configured yet)",
+       len(al) == 1 and al[0]["result"]["email"]["sent"] is True and al[0]["result"]["slack"].get("reason") == "no_channel", al)
+    st3 = invoke({"action": "offenders-standing", "type": "customer", "subjectId": C})
+    ok("customer standing NOT penalized by a failed payment", (st3.get("offenses90d") or 0) == 0, st3)
+    invoke({"action": "payments-dev-fixture", "customerUserId": C, "card": "visa"})
     s, r = pay(CTOK, action="retry", requestId=RID3)
     pc = pis_for(ACCT, RID3)
-    ok("retry with the new default card -> charged, SAME PaymentIntent (one charge per request)", s == 200 and r.get("payment", {}).get("status") == "charged"
-       and len(pc) == 1 and pc[0]["status"] == "succeeded", (s, r, [(p["id"], p["status"]) for p in pc]))
+    rest = [p for p in pc if p["metadata"].get("kind") == "service"]
+    ok("customer fixes the card and taps Try again (works after failed_final) -> charged; the amount above the hold is ONE off-session PI",
+       s == 200 and r.get("payment", {}).get("status") == "charged" and len(rest) == 1 and rest[0]["status"] == "succeeded", (s, r.get("payment"), [(p["id"], p["metadata"].get("kind"), p["status"]) for p in pc]))
+    s, d = detail(CTOK, RID3); fb3 = d["request"].get("bill") or {}
+    ok("captured hold + the rest = final bill total", holds_of(ACCT, RID3, "primary")[0]["amount_received"] + rest[0]["amount_received"] == round(fb3.get("total", 0) * 100) if rest else False,
+       (fb3.get("total"), [p.get("amount_received") for p in pc]))
 
-    # ── 7. off-session authentication required -> requires_action + link ──────
+    # ── 7. 3-D Secure card (4000 0025 0000 3155) -> hold requires_action + link; card update -> held ──
     DEMAIL, DTOK = make_customer("d", "Devon"); D = sub_of(DTOK)
     invoke({"action": "payments-dev-fixture", "customerUserId": D, "card": "auth_required"})
     created["stripeCustomers"].add(tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{D}", "sk": "stripe"})["Item"]["stripeCustomerId"])
@@ -391,13 +446,21 @@ try:
     ok("instant request with the auth-required card", s == 201 and RID4, (s, r))
     s, r = mjobs(action="accept-offer", requestId=RID4); J4 = (r.get("job") or {}).get("jobId"); created["jobs"].add(J4)
     ok("mechanic accepts it", s == 200 and J4, (s, r))
-    run_job(J4); mjobs(action="job-status", jobId=J4, status="completed")
     s, d = detail(DTOK, RID4); p4 = (d.get("request") or {}).get("payment", {})
-    ok("card needing authentication off-session -> requires_action with a hosted confirm link", p4.get("status") == "requires_action" and str(p4.get("actionUrl", "")).startswith("https://"), p4)
+    ok("hold needs 3-D Secure off-session -> payment.status requires_action with a hosted confirm link; hold failed; cancelAt shown",
+       p4.get("status") == "requires_action" and p4.get("holdProblem") and str(p4.get("actionUrl", "")).startswith("https://") and (p4.get("hold") or {}).get("status") == "failed"
+       and (p4.get("hold") or {}).get("cancelAt"), p4)
+    ok("mechanic job view: paymentSecured false", job_view(J4).get("paymentSecured") is False, job_view(J4).get("paymentSecured"))
     s, r = pay(DTOK, action="payment-action", requestId=RID4)
-    ok("payment-action gives Stripe.js what it needs: clientSecret + stripeAccount + publishableKey", s == 200 and r.get("clientSecret", "").startswith("pi_") and r.get("stripeAccount") == ACCT and r.get("publishableKey"), (s, {k: r.get(k) for k in ("stripeAccount", "status")}))
+    ok("payment-action (hold) gives Stripe.js what it needs: clientSecret + stripeAccount + publishableKey", s == 200 and r.get("clientSecret", "").startswith("pi_") and r.get("stripeAccount") == ACCT and r.get("publishableKey"), (s, {k: r.get(k) for k in ("stripeAccount", "status")}))
     s, r = pay(ATOK, action="payment-action", requestId=RID4)
     ok("another customer cannot fetch it (404)", s == 404, (s, r))
+    fx = invoke({"action": "payments-dev-fixture", "customerUserId": D, "card": "visa", "makeDefault": False})
+    s, r = pay(DTOK, action="set-default", paymentMethodId=fx["customer"]["paymentMethodId"])
+    s2, d = detail(DTOK, RID4); p4 = d["request"]["payment"]
+    ok("customer switches to a good card (set-default) -> the failed hold is retried at once -> authorized, hold held",
+       s == 200 and any(h.get("requestId") == RID4 and h.get("status") == "held" for h in r.get("holdRetries", [])) and p4.get("status") == "authorized" and p4["hold"]["status"] == "held", (r.get("holdRetries"), p4))
+    ok("the 3-D Secure PI that was never confirmed got cancelled; one live hold", sorted(p["status"] for p in holds_of(ACCT, RID4)) == ["canceled", "requires_capture"], [(p["id"], p["status"]) for p in holds_of(ACCT, RID4)])
 
     # ── 8. webhook: signature-verified, env-scoped, real deliveries de-duplicated ─
     body = json.dumps({"id": f"evt_e2e_{TS}", "type": "account.updated", "livemode": False, "data": {"object": {"id": ACCT, "metadata": {"env": "staging"}}}})
@@ -409,13 +472,96 @@ try:
     time.sleep(10)
     wh = tbl("CarsidoServicePayment").query(KeyConditionExpression=Key("pk").eq("whevt"))["Items"]
     ok("Stripe delivered real connected-account events to /StripeConnectWebhook (de-dup rows recorded)", any(x.get("type", "").startswith("payment_intent.") for x in wh), [x.get("type") for x in wh][:10])
+    ok("hold events subscribed + delivered (payment_intent.amount_capturable_updated / canceled)",
+       any(x.get("type") in ("payment_intent.amount_capturable_updated", "payment_intent.canceled") for x in wh), sorted({x.get("type") for x in wh}))
+
+    # ── 9. insufficient funds (4000 0000 0000 9995) -> auth_failed -> card update -> hold ──
+    EEMAIL, ETOK = make_customer("e", "Emery"); E = sub_of(ETOK)
+    invoke({"action": "payments-dev-fixture", "customerUserId": E, "card": "insufficient_funds"})
+    created["stripeCustomers"].add(tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{E}", "sk": "stripe"})["Item"]["stripeCustomerId"])
+    pin_classes()
+    s, r = svc(ETOK, action="submit", idempotencyKey=f"e2e-{TS}-inst-e", draft=draft(vehicle={"year": 2015, "make": "Kia", "model": "Soul"},
+               windowStart=at_local(3, "08:00"), windowEnd=at_local(3, "12:00"), useVoucher=False))
+    RID5 = r.get("requestId"); created["requests"].add(RID5)
+    s, r = mjobs(action="accept-offer", requestId=RID5); J5 = (r.get("job") or {}).get("jobId"); created["jobs"].add(J5)
+    s, d = detail(ETOK, RID5); p5 = d["request"].get("payment", {})
+    ok("insufficient funds at booking -> payment.status auth_failed ('insufficient funds'), hold failed with a cancelAt 12 h before the start",
+       p5.get("status") == "auth_failed" and p5.get("failureMessage") == "insufficient funds" and (p5.get("hold") or {}).get("status") == "failed"
+       and (p5.get("hold") or {}).get("cancelAt"), p5)
+    ok("customer told at once: hold_failed audit + holdfail marker (email + push sent by the engine)",
+       tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{E}", "sk": f"holdfail#{RID5}"}).get("Item") is not None)
+    invoke({"action": "payments-dev-fixture", "customerUserId": E, "card": "visa"})
+    s, r = pay(ETOK, action="retry-hold", requestId=RID5)
+    ok("card updated -> retry-hold -> authorized, hold held, mechanic sees Payment secured",
+       s == 200 and r.get("payment", {}).get("status") == "authorized" and r["payment"]["hold"]["status"] == "held" and job_view(J5).get("paymentSecured") is True, (s, r))
+
+    # ── 10. still no hold 12 h before the visit -> free system cancel (injected clock) ──
+    FEMAIL, FTOK = make_customer("f", "Finley"); F = sub_of(FTOK)
+    invoke({"action": "payments-dev-fixture", "customerUserId": F, "card": "insufficient_funds"})
+    created["stripeCustomers"].add(tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{F}", "sk": "stripe"})["Item"]["stripeCustomerId"])
+    pin_classes()
+    s, r = svc(FTOK, action="submit", idempotencyKey=f"e2e-{TS}-inst-f", draft=draft(vehicle={"year": 2014, "make": "Subaru", "model": "Outback"},
+               windowStart=at_local(3, "12:30"), windowEnd=at_local(3, "16:30"), useVoucher=False))
+    RID6 = r.get("requestId"); created["requests"].add(RID6)
+    s, r = mjobs(action="accept-offer", requestId=RID6); J6 = (r.get("job") or {}).get("jobId"); created["jobs"].add(J6)
+    cancel_at = pre_of(RID6).get("cancelAt")
+    start6 = tbl("CarsidoMechanicJob").get_item(Key={"jobId": J6})["Item"]["startAt"]
+    ok("hold failed -> cancelAt = start - 12 h", cancel_at and cancel_at[:16] == plus(start6, hours=-12)[:16], (cancel_at, start6))
+    r = pay_sweep(plus(cancel_at, minutes=-30), RID6)
+    ok("30 min before the line: still booked", tbl("CarsidoMechanicRequest").get_item(Key={"requestId": RID6})["Item"]["status"] == "booked", r)
+    r = pay_sweep(plus(cancel_at, minutes=1), RID6)
+    rq6 = tbl("CarsidoMechanicRequest").get_item(Key={"requestId": RID6})["Item"]; j6 = tbl("CarsidoMechanicJob").get_item(Key={"jobId": J6})["Item"]
+    ok("at the 12 h line -> request + job cancelled by the system (payment_not_secured), slot released, no late fee",
+       rq6["status"] == "cancelled" and rq6.get("cancelledBy") == "system" and rq6.get("cancelReason") == "payment_not_secured" and j6["status"] == "cancelled"
+       and not rq6.get("lateFee") and not (rq6.get("payment") or {}).get("lateFee"), (rq6.get("status"), rq6.get("cancelReason"), j6.get("status"), r))
+    s, d = detail(FTOK, RID6)
+    ok("customer view: hold released (reason not_secured)", (d["request"]["payment"].get("hold") or {}).get("status") == "released" and d["request"]["payment"]["hold"].get("reason") == "not_secured", d["request"].get("payment"))
+    st6 = invoke({"action": "offenders-standing", "type": "customer", "subjectId": F})
+    ok("no offense for the customer", (st6.get("offenses90d") or 0) == 0, st6)
+    al = alerts_for(RID6, "preauth_cancel")
+    ok("staff alert for the auto-cancel recorded (email sent)", len(al) == 1 and al[0]["result"]["email"]["sent"] is True, al)
+
+    # ── 11. visit 7 days out -> hold SCHEDULED for 48 h before; the sweep places it; free cancel releases it ──
+    GEMAIL, GTOK = make_customer("g", "Gray"); G = sub_of(GTOK)
+    invoke({"action": "payments-dev-fixture", "customerUserId": G, "card": "visa"})
+    created["stripeCustomers"].add(tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{G}", "sk": "stripe"})["Item"]["stripeCustomerId"])
+    pin_classes()
+    s, r = svc(GTOK, action="submit", idempotencyKey=f"e2e-{TS}-inst-g", draft=draft(vehicle={"year": 2020, "make": "Tesla", "model": "Model 3"},
+               windowStart=at_local(7, "08:00"), windowEnd=at_local(7, "12:00"), useVoucher=False))
+    RID7 = r.get("requestId"); created["requests"].add(RID7)
+    s, r = mjobs(action="accept-offer", requestId=RID7); J7 = (r.get("job") or {}).get("jobId"); created["jobs"].add(J7)
+    start7 = tbl("CarsidoMechanicJob").get_item(Key={"jobId": J7})["Item"]["startAt"]
+    s, d = detail(GTOK, RID7); h7 = d["request"]["payment"].get("hold") or {}
+    ok("visit 7 days out -> hold.status scheduled, scheduledFor = start - 48 h, no PaymentIntent yet",
+       h7.get("status") == "scheduled" and h7.get("scheduledFor", "")[:16] == plus(start7, hours=-48)[:16] and not pis_for(ACCT, RID7), h7)
+    ok("mechanic sees 'Payment not secured yet' (paymentSecured false)", job_view(J7).get("paymentSecured") is False, job_view(J7))
+    pay_sweep(plus(h7["scheduledFor"], minutes=1), RID7)
+    s, d = detail(GTOK, RID7); h7 = d["request"]["payment"].get("hold") or {}
+    ok("sweep at start - 48 h places the hold -> held", h7.get("status") == "held" and len(holds_of(ACCT, RID7)) == 1 and job_view(J7).get("paymentSecured") is True, h7)
+    s, r = svc(GTOK, action="cancel", requestId=RID7)
+    time.sleep(2)
+    hp7 = holds_of(ACCT, RID7)
+    ok("free cancel (> 24 h ahead) -> hold released: PaymentIntent canceled, payment.hold released",
+       s == 200 and not r.get("preview") and hp7 and hp7[0]["status"] == "canceled" and (r.get("request", {}).get("payment", {}).get("hold") or {}).get("status") == "released", (s, r.get("request", {}).get("payment"), [p["status"] for p in hp7]))
+
+    # ── 12. absorption budget alerts: 80% and 100%, once per month each (injected usage, test month) ──
+    TEST_MONTH = "2099-01"
+    invoke({"action": "payments-budget-check", "month": TEST_MONTH, "reset": True})
+    b1 = invoke({"action": "payments-budget-check", "month": TEST_MONTH, "absorbedUsd": 1700})
+    b2 = invoke({"action": "payments-budget-check", "month": TEST_MONTH, "absorbedUsd": 1800})
+    b3 = invoke({"action": "payments-budget-check", "month": TEST_MONTH, "absorbedUsd": 2000})
+    b4 = invoke({"action": "payments-budget-check", "month": TEST_MONTH, "absorbedUsd": 2500})
+    ok("budget $2000: 85% -> alert 80 once; 90% -> none; 100% -> alert 100 once; 125% -> none",
+       [b1.get("alerted"), b2.get("alerted"), b3.get("alerted"), b4.get("alerted")] == [[80], [], [100], []] and b1.get("budgetUsd") == 2000, (b1, b2, b3, b4))
+    ba = [a for a in tbl("CarsidoServicePayment").query(KeyConditionExpression=Key("pk").eq("alert"))["Items"] if a.get("kind") == "budget" and (a.get("data") or {}).get("month") == TEST_MONTH]
+    ok("two budget alerts recorded for the month, email sent", len(ba) == 2 and all(a["result"]["email"]["sent"] for a in ba), [(a["data"].get("pct"), a["result"]) for a in ba])
 
 finally:
     errs = []
     def safe(f, *a, **k):
         try: f(*a, **k)
         except Exception as e: errs.append(str(e)[:200])
-    custs = [x for x in [globals().get(n) for n in ("A", "B", "C", "D")] if x]
+    custs = [x for x in [globals().get(n) for n in ("A", "B", "C", "D", "E", "F", "G")] if x]
     reqT, jobT, payT = tbl("CarsidoMechanicRequest"), tbl("CarsidoMechanicJob"), tbl("CarsidoServicePayment")
     for c in custs:
         for it in reqT.query(IndexName="CustomerIndex", KeyConditionExpression=Key("customerUserId").eq(c))["Items"]:
@@ -427,7 +573,14 @@ finally:
         safe(reqT.delete_item, Key={"requestId": rid})
     for jid in [x for x in created["jobs"] if x]:
         safe(jobT.delete_item, Key={"jobId": jid}); safe(tbl("CarsidoMechanicRating").delete_item, Key={"jobId": jid})
+    rids = {x for x in created["requests"] if x}
+    for it in payT.query(KeyConditionExpression=Key("pk").eq("due"))["Items"]:
+        if it.get("requestId") in rids: safe(payT.delete_item, Key={"pk": "due", "sk": it["sk"]})
+    for it in payT.query(KeyConditionExpression=Key("pk").eq("alert"))["Items"]:
+        if (it.get("data") or {}).get("requestId") in rids or (it.get("data") or {}).get("month") == "2099-01": safe(payT.delete_item, Key={"pk": "alert", "sk": it["sk"]})
+    safe(payT.delete_item, Key={"pk": "budget", "sk": "2099-01"})
     for c in custs:
+        for it in payT.query(KeyConditionExpression=Key("pk").eq(f"cust#{c}"))["Items"]: safe(payT.delete_item, Key={"pk": it["pk"], "sk": it["sk"]})
         safe(payT.delete_item, Key={"pk": f"cust#{c}", "sk": "stripe"})
         safe(tbl("CarsidoMechanicCustomer").delete_item, Key={"customerUserId": c})
         for it in tbl("CarsidoServiceVoucher").query(KeyConditionExpression=Key("customerUserId").eq(c))["Items"]:

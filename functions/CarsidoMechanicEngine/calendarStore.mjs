@@ -13,10 +13,14 @@
  *   kind "ical"   (default): url + busy.
  *   kind "google": tokenCt (refresh token, KMS-encrypted with context app/env/mechanicUserId),
  *                  clientId, email, writeJobs, jobsCalendarId, eventHashes, busy.
+ *   kind "microsoft": same as google (KMS context adds provider "microsoft"); eventHashes
+ *                  maps jobId -> {id, h} because Graph assigns event ids. Microsoft rotates
+ *                  refresh tokens, so tokenCt is rewritten after every refresh.
  */
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { busyFromIcs, normalizeIcsUrl } from "./ics.mjs";
 import * as G from "./googleCal.mjs";
+import * as M from "./msCal.mjs";
 
 export const HORIZON_DAYS = 35;
 export const MAX_CALENDARS = 5;
@@ -78,10 +82,11 @@ export async function fetchIcs(url, fetchImpl = fetch) {
 /** What the app may see about a stored calendar. The address itself never leaves the server. */
 export function calendarView(c) {
   let hint = null;
-  if (c.kind === "google") hint = c.email || null;
+  const oauth = c.kind === "google" || c.kind === "microsoft";
+  if (oauth) hint = c.email || null;
   else try { const u = new URL(c.url); hint = `${u.hostname}/…${u.pathname.slice(-6)}`; } catch {}
   return { calendarId: c.calendarId, kind: c.kind || "ical", provider: c.provider, label: c.label, hint, addedAt: c.addedAt,
-    writesJobs: c.kind === "google" ? !!c.writeJobs : false,
+    writesJobs: oauth ? !!c.writeJobs : false,
     lastSyncAt: c.lastSyncAt || null, lastOkAt: c.lastOkAt || null, lastError: c.lastError || null,
     busyCount: (c.busy || []).length };
 }
@@ -107,6 +112,14 @@ export const ERROR_TEXT = {
   no_busy_permission: "Carsido needs permission to see when you're busy. Connect again and leave that box ticked.",
   no_refresh_token: "Google didn't give lasting access. Try connecting again.",
   wrong_client: "This app build can't connect Google here.",
+  ms_wrong_client: "This app build can't connect Outlook here.",
+  ms_needs_approval: "Your organization has to approve Carsido before you can connect this Outlook calendar. Ask your IT admin, or connect a personal Microsoft account.",
+  ms_reconnect_needed: "Microsoft disconnected Carsido. Tap Reconnect.",
+  ms_permission_removed: "Carsido no longer has permission to your Outlook calendar. Tap Reconnect.",
+  microsoft_error: "Microsoft had a problem. We'll retry.",
+  ms_exchange_failed: "Microsoft didn't accept the sign-in. Try again.",
+  ms_no_calendar_permission: "Carsido needs permission to your calendar. Connect again and accept.",
+  ms_no_refresh_token: "Microsoft didn't give lasting access. Try connecting again.",
 };
 
 export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch, env = "dev", kms = null, jobsFor = async () => [], labelsFor = async () => ({}) }) {
@@ -128,6 +141,7 @@ export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch, env = "dev", kms
   }
 
   const kctx = (mechanicUserId) => ({ app: "carsido-mechanic-calendar", env, mechanicUserId });
+  const mctx = (mechanicUserId) => ({ ...kctx(mechanicUserId), provider: "microsoft" });
   const setErr = (c, at, error) => ddb.send(new UpdateCommand({ TableName: T.calendar, Key: { mechanicUserId: c.mechanicUserId, calendarId: c.calendarId },
     UpdateExpression: "SET lastSyncAt = :t, lastError = :e", ConditionExpression: "attribute_exists(calendarId)",
     ExpressionAttributeValues: { ":t": at, ":e": error } })).catch(() => {});
@@ -192,8 +206,76 @@ export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch, env = "dev", kms
     return { calendar: calendarView(fresh) };
   }
 
+  /**
+   * Microsoft access for a stored row. A rotated refresh token is saved right away
+   * (before anything else can fail), re-encrypted with the same key and context.
+   */
+  async function msAccessFor(c) {
+    const refreshToken = await kms.decrypt(c.tokenCt, mctx(c.mechanicUserId));
+    const a = await M.refreshAccess(fetchImpl, { refreshToken, clientId: c.clientId });
+    if (a.refreshToken && a.refreshToken !== refreshToken) {
+      const tokenCt = await kms.encrypt(a.refreshToken, mctx(c.mechanicUserId));
+      await ddb.send(new UpdateCommand({ TableName: T.calendar, Key: { mechanicUserId: c.mechanicUserId, calendarId: c.calendarId },
+        UpdateExpression: "SET tokenCt = :tk", ConditionExpression: "attribute_exists(calendarId)", ExpressionAttributeValues: { ":tk": tokenCt } })).catch(() => {});
+      c.tokenCt = tokenCt;
+    }
+    return a;
+  }
+
+  async function microsoftSync(c, tz, now) {
+    const at = new Date(now).toISOString();
+    const a = await msAccessFor(c);
+    if (a.error) { await setErr(c, at, a.error); return { calendarId: c.calendarId, error: a.error }; }
+    const fb = await M.busyTimes(fetchImpl, a.accessToken, now - 86400000, now + HORIZON_DAYS * 86400000, tz);
+    if (fb.error) { await setErr(c, at, fb.error); return { calendarId: c.calendarId, error: fb.error }; }
+    const set = { ":t": at, ":b": fb.busy.slice(0, MAX_BLOCKS) };
+    let expr = "SET lastSyncAt = :t, lastOkAt = :t, busy = :b";
+    let jobsResult = null;
+    if (c.writeJobs) {
+      const cal = await M.ensureJobsCalendar(fetchImpl, a.accessToken, c.jobsCalendarId);
+      if (cal.calendarId) {
+        // A different calendar means the event ids we kept belong elsewhere.
+        const prev = cal.calendarId === c.jobsCalendarId ? c.eventHashes || {} : {};
+        const jobs = await jobsFor(c.mechanicUserId, new Date(now - 86400000).toISOString(), new Date(now + 90 * 86400000).toISOString());
+        jobsResult = await M.syncJobsToMicrosoft(fetchImpl, a.accessToken, cal.calendarId, jobs, await labelsFor(), prev, tz);
+        expr += ", jobsCalendarId = :c, eventHashes = :h";
+        set[":c"] = cal.calendarId; set[":h"] = jobsResult.hashes;
+      }
+    }
+    await ddb.send(new UpdateCommand({ TableName: T.calendar, Key: { mechanicUserId: c.mechanicUserId, calendarId: c.calendarId },
+      UpdateExpression: `${expr} REMOVE lastError`, ConditionExpression: "attribute_exists(calendarId)", ExpressionAttributeValues: set })).catch(() => {});
+    return { calendarId: c.calendarId, busy: set[":b"].length, jobs: jobsResult && { written: jobsResult.written, removed: jobsResult.removed, failed: jobsResult.failed } };
+  }
+
+  /** The app finished Microsoft's sign-in: swap the one-time code, keep the refresh token encrypted. */
+  async function connectMicrosoft(profile, b, now) {
+    const redirect = M.MS_REDIRECTS[env];
+    if (!redirect || b.clientId !== M.MS_CLIENT_ID || b.redirectUri !== redirect) return { http: 400, error: "ms_wrong_client", message: ERROR_TEXT.ms_wrong_client };
+    if (typeof b.code !== "string" || typeof b.codeVerifier !== "string" || !b.code || b.code.length > 4096 || b.codeVerifier.length < 43 || b.codeVerifier.length > 128) return { http: 400, error: "bad_request" };
+    const tok = await M.exchangeCode(fetchImpl, { code: b.code, codeVerifier: b.codeVerifier, clientId: M.MS_CLIENT_ID, redirectUri: redirect });
+    if (tok.error) return { http: 400, error: tok.error, message: ERROR_TEXT[tok.error] };
+    if (!M.grantedScopes(tok.scope).readWrite) return { http: 400, error: "ms_no_calendar_permission", message: ERROR_TEXT.ms_no_calendar_permission };
+    if (!tok.refresh_token) return { http: 400, error: "ms_no_refresh_token", message: ERROR_TEXT.ms_no_refresh_token };
+    const who = await M.me(fetchImpl, tok.access_token);
+    if (who.error) return { http: 502, error: who.error, message: ERROR_TEXT[who.error] || ERROR_TEXT.microsoft_error };
+    const calendarId = `microsoft_${who.id.replace(/[^A-Za-z0-9]/g, "").slice(0, 40)}`;
+    const existing = await list(profile.mechanicUserId);
+    const same = existing.find((c) => c.calendarId === calendarId);
+    if (!same && existing.length >= MAX_CALENDARS) return { http: 409, error: "too_many_calendars", message: `Up to ${MAX_CALENDARS} calendars.` };
+    const item = { mechanicUserId: profile.mechanicUserId, calendarId, kind: "microsoft", provider: "microsoft",
+      label: "Outlook Calendar", email: who.email ? who.email.slice(0, 120) : null,
+      clientId: M.MS_CLIENT_ID, writeJobs: true, tokenCt: await kms.encrypt(tok.refresh_token, mctx(profile.mechanicUserId)),
+      jobsCalendarId: same?.jobsCalendarId, eventHashes: same?.eventHashes || {},
+      addedAt: same?.addedAt || new Date(now).toISOString(), connectedAt: new Date(now).toISOString(), busy: same?.busy || [] };
+    await ddb.send(new PutCommand({ TableName: T.calendar, Item: item }));
+    await microsoftSync(item, profile.timeZone || "America/Los_Angeles", now);
+    const fresh = (await list(profile.mechanicUserId)).find((c) => c.calendarId === calendarId) || item;
+    return { calendar: calendarView(fresh) };
+  }
+
   async function syncOne(c, tz, now) {
     if (c.kind === "google") return googleSync(c, tz, now);
+    if (c.kind === "microsoft") return microsoftSync(c, tz, now);
     const got = await fetchIcs(c.url, fetchImpl);
     const at = new Date(now).toISOString();
     if (got.error) {
@@ -257,8 +339,20 @@ export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch, env = "dev", kms
         } catch {}
       }
     }
+    let revokeHint;
+    if (String(calendarId).startsWith("microsoft_")) {
+      const c = (await list(mechanicUserId)).find((x) => x.calendarId === calendarId);
+      if (c?.tokenCt) {
+        // Best effort: take our "Carsido jobs" calendar back out. No per-token revoke exists.
+        try {
+          const a = await msAccessFor(c);
+          if (a.accessToken && c.jobsCalendarId) await M.deleteCalendar(fetchImpl, a.accessToken, c.jobsCalendarId);
+        } catch {}
+        revokeHint = M.REVOKE_HINT;
+      }
+    }
     const r = await ddb.send(new DeleteCommand({ TableName: T.calendar, Key: { mechanicUserId, calendarId }, ReturnValues: "ALL_OLD" }));
-    return r.Attributes ? { removed: calendarId } : { http: 404, error: "not_found" };
+    return r.Attributes ? { removed: calendarId, ...(revokeHint ? { revokeHint } : {}) } : { http: 404, error: "not_found" };
   }
 
   /** Re-read the mechanic's calendars now (the app's "Refresh"), at most once a minute each. */
@@ -317,5 +411,5 @@ export function makeCalendars({ ddb, T, cmd, fetchImpl = fetch, env = "dev", kms
     return timingSafeEqual(Buffer.from(want), Buffer.from(token));
   }
 
-  return { list, busyFor, add, remove, syncMine, sweep, feedToken, checkFeedToken, syncOne, connectGoogle };
+  return { list, busyFor, add, remove, syncMine, sweep, feedToken, checkFeedToken, syncOne, connectGoogle, connectMicrosoft };
 }

@@ -11,6 +11,7 @@
  *        | register-device | unregister-device
  *        | add-calendar | remove-calendar | sync-calendars | calendar-feed-link {rotate?}
  *        | connect-google {code, codeVerifier, clientId, redirectUri}
+ *        | connect-microsoft {code, codeVerifier, clientId, redirectUri}   Outlook (msCal.mjs)
  *        ONBOARDING (Dec 23 2026; rules in onboarding.mjs, I/O in onboardingStore.mjs):
  *        | set-service-area {state, countyFips}   first step; creates the profile, reserves a $20 spot
  *        | credential-upload-url {contentType}    10-min presigned PUT to the private bucket
@@ -510,7 +511,7 @@ async function settings(event, context, T, now) {
     return reply(http, rest);
   }
 
-  if (["add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link", "connect-google"].includes(action)) {
+  if (["add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link", "connect-google", "connect-microsoft"].includes(action)) {
     const p0 = await getProfile(T, caller.userId);
     if (!p0) return reply(409, { error: "finish_setup_first" });
     const cals = calendarsFor(T);
@@ -520,12 +521,14 @@ async function settings(event, context, T, now) {
     else if (action === "sync-calendars") r = await cals.syncMine(p0, now);
     else if (action === "connect-google") r = await cals.connectGoogle(p0, { code: body.code, codeVerifier: body.codeVerifier,
       clientId: str(body.clientId, 200), redirectUri: str(body.redirectUri, 300) }, now);
+    else if (action === "connect-microsoft") r = await cals.connectMicrosoft(p0, { code: body.code, codeVerifier: body.codeVerifier,
+      clientId: str(body.clientId, 200), redirectUri: str(body.redirectUri, 300) }, now);
     else r = { calendarFeed: feedLinks(event, caller.userId, await cals.feedToken(caller.userId, { rotate: body.rotate === true }, now)) };
     const { http = 200, ...rest } = r;
     return reply(http, rest);
   }
 
-  return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan", "register-device", "unregister-device", "add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link", "connect-google",
+  return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan", "register-device", "unregister-device", "add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link", "connect-google", "connect-microsoft",
     "set-service-area", "credential-upload-url", "add-credential", "remove-credential", "skip-credentials", "background-consent",
     "onboarding", "local-pricing", "set-hourly-rate", "kyc-start", "kyc-upload", "kyc-liveness", "kyc-run", "kyc-skip",
     "photo-use-verification", "photo-upload-url", "photo-submit"] });

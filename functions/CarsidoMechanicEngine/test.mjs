@@ -681,6 +681,184 @@ test("google: a token encrypted for one mechanic can't be decrypted as another",
 });
 
 
+// ── Outlook / Microsoft calendar connection (fake Microsoft) ──────────────
+import * as MC from "./msCal.mjs";
+
+function fakeMicrosoft({ scope = "https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/User.Read", tokenError = null, refreshError = null, rotate = true, existingJobsCal = false } = {}) {
+  const calls = [];
+  const events = new Map();
+  const calendars = new Map([["default-cal", "Calendar"]]);
+  if (existingJobsCal) calendars.set("old-jobs", "Carsido jobs");
+  let n = 0, rt = 0;
+  const json = (status, body) => ({ status, ok: status >= 200 && status < 300, text: async () => (body == null ? "" : JSON.stringify(body)) });
+  const f = async (url, init = {}) => {
+    const m = init.method || "GET";
+    calls.push({ m, url, body: init.body, headers: init.headers });
+    if (url.endsWith("/oauth2/v2.0/token")) {
+      const p = new URLSearchParams(init.body);
+      if (p.get("client_secret")) return json(400, { error: "invalid_request" });
+      if (p.get("grant_type") === "authorization_code") {
+        if (tokenError) return json(400, tokenError);
+        return p.get("code") === "good" ? json(200, { access_token: "at", refresh_token: "rt-SECRET-0", scope }) : json(400, { error: "invalid_grant", error_codes: [9002313] });
+      }
+      if (refreshError) return json(400, refreshError);
+      rt++;
+      return json(200, { access_token: `at${rt}`, ...(rotate ? { refresh_token: `rt-SECRET-${rt}` } : {}), scope });
+    }
+    const u = new URL(url);
+    const path = u.pathname.replace(/^\/v1\.0/, "");
+    if (path === "/me") return json(200, { id: "00000000-0000-0000-abcd-1234567890ab", mail: null, userPrincipalName: "mech@outlook.com" });
+    if (path === "/me/calendarView") return json(200, { value: [
+      { start: { dateTime: "2027-01-12T17:00:00.0000000", timeZone: "UTC" }, end: { dateTime: "2027-01-12T18:00:00.0000000", timeZone: "UTC" }, showAs: "busy" },
+      { start: { dateTime: "2027-01-12T17:30:00.0000000", timeZone: "UTC" }, end: { dateTime: "2027-01-12T19:00:00.0000000", timeZone: "UTC" }, showAs: "tentative" },
+      { start: { dateTime: "2027-01-13T17:00:00.0000000", timeZone: "UTC" }, end: { dateTime: "2027-01-13T18:00:00.0000000", timeZone: "UTC" }, showAs: "free" },
+    ] });
+    if (path === "/me/calendars" && m === "GET") return json(200, { value: [...calendars].map(([id, name]) => ({ id, name })) });
+    if (path === "/me/calendars" && m === "POST") { const id = `cal-${++n}`; calendars.set(id, JSON.parse(init.body).name); return json(201, { id }); }
+    const calM = path.match(/^\/me\/calendars\/([^/]+)$/);
+    if (calM && m === "GET") return calendars.has(decodeURIComponent(calM[1])) ? json(200, { id: calM[1] }) : json(404, { error: { code: "ErrorItemNotFound" } });
+    if (calM && m === "DELETE") { calendars.delete(decodeURIComponent(calM[1])); return json(204, null); }
+    const newEv = path.match(/^\/me\/calendars\/([^/]+)\/events$/);
+    if (newEv && m === "POST") { const id = `ev-${++n}`; events.set(id, JSON.parse(init.body)); return json(201, { id }); }
+    const evM = path.match(/^\/me\/events\/([^/]+)$/);
+    if (evM && m === "PATCH") return events.has(evM[1]) ? (events.set(evM[1], JSON.parse(init.body)), json(200, { id: evM[1] })) : json(404, {});
+    if (evM && m === "DELETE") { events.delete(evM[1]); return json(204, null); }
+    return json(500, {});
+  };
+  return { f, calls, events, calendars };
+}
+const MSBODY = { code: "good", codeVerifier: "v".repeat(64), clientId: MC.MS_CLIENT_ID, redirectUri: "carsidomechanic-dev://oauth/microsoft" };
+const msCals = (ms, T, extra = {}) => { const { ddb, cmd, t } = fakeDdb(); return { cals: makeCalendars({ ddb, T, cmd, fetchImpl: ms.f, env: "dev", kms: fakeKms, ...extra }), t }; };
+
+test("microsoft connect: wrong client id or redirect refused before calling Microsoft", async () => {
+  const ms = fakeMicrosoft(); const { cals } = msCals(ms, { calendar: "CarsidoMechanicCalendar_m1", profile: "P" });
+  const p = { mechanicUserId: "m1", timeZone: TZ };
+  assert.equal((await cals.connectMicrosoft(p, { ...MSBODY, clientId: "11111111-2222-3333-4444-555555555555" }, 0)).error, "ms_wrong_client");
+  assert.equal((await cals.connectMicrosoft(p, { ...MSBODY, redirectUri: "carsidomechanic://oauth/microsoft" }, 0)).error, "ms_wrong_client", "prod redirect refused on dev");
+  assert.equal((await cals.connectMicrosoft(p, { ...MSBODY, codeVerifier: "short" }, 0)).error, "bad_request");
+  assert.equal(ms.calls.length, 0);
+});
+
+test("microsoft exchange: public client (no secret), PKCE verifier + scopes sent; bad code -> code_expired", async () => {
+  const ms = fakeMicrosoft();
+  const ok = await MC.exchangeCode(ms.f, { code: "good", codeVerifier: "v".repeat(64), clientId: MC.MS_CLIENT_ID, redirectUri: MS_REDIRECT_DEV() });
+  assert.equal(ok.refresh_token, "rt-SECRET-0");
+  const p = new URLSearchParams(ms.calls[0].body);
+  assert.equal(p.get("client_secret"), null);
+  assert.equal(p.get("code_verifier"), "v".repeat(64));
+  assert.equal(p.get("grant_type"), "authorization_code");
+  assert.match(p.get("scope"), /offline_access/);
+  assert.equal((await MC.exchangeCode(ms.f, { code: "bad", codeVerifier: "v".repeat(64), clientId: MC.MS_CLIENT_ID, redirectUri: MS_REDIRECT_DEV() })).error, "code_expired");
+});
+function MS_REDIRECT_DEV() { return MC.MS_REDIRECTS.dev; }
+
+test("microsoft errors: consent/admin approval -> needs approval; invalid_grant on refresh -> reconnect", async () => {
+  assert.equal(MC.tokenErrorKind({ error: "invalid_grant", error_codes: [65001], error_description: "AADSTS65001: The user or administrator has not consented" }), "approval");
+  assert.equal(MC.tokenErrorKind({ error: "consent_required" }), "approval");
+  assert.equal(MC.tokenErrorKind({ error: "access_denied", error_description: "AADSTS90094: Admin approval required" }), "approval");
+  assert.equal(MC.tokenErrorKind({ error: "invalid_grant", error_codes: [70008] }), "invalid_grant");
+  assert.equal(MC.tokenErrorKind({ error: "server_error" }), "other");
+  const ms = fakeMicrosoft({ tokenError: { error: "invalid_grant", error_codes: [65001], error_description: "AADSTS65001: not consented" } });
+  const { cals, t } = msCals(ms, { calendar: "CarsidoMechanicCalendar_m2", profile: "P" });
+  const r = await cals.connectMicrosoft({ mechanicUserId: "m1", timeZone: TZ }, MSBODY, 0);
+  assert.equal(r.error, "ms_needs_approval");
+  assert.match(r.message, /organization has to approve/);
+  assert.equal(t("CarsidoMechanicCalendar_m2").size, 0);
+  const rr = await MC.refreshAccess(fakeMicrosoft({ refreshError: { error: "invalid_grant", error_codes: [700082] } }).f, { refreshToken: "x", clientId: MC.MS_CLIENT_ID });
+  assert.equal(rr.error, "ms_reconnect_needed");
+  const rr2 = await MC.refreshAccess(fakeMicrosoft({ refreshError: { error: "invalid_grant", error_codes: [65001] } }).f, { refreshToken: "x", clientId: MC.MS_CLIENT_ID });
+  assert.equal(rr2.error, "ms_needs_approval");
+});
+
+test("microsoft busy: free + cancelled ignored, overlaps merged, all-day = the mechanic's local day", () => {
+  const b = MC.busyFromEvents([
+    { start: { dateTime: "2027-01-12T17:00:00.0000000" }, end: { dateTime: "2027-01-12T18:00:00.0000000" }, showAs: "busy" },
+    { start: { dateTime: "2027-01-12T17:30:00.0000000" }, end: { dateTime: "2027-01-12T19:00:00.0000000" }, showAs: "oof" },
+    { start: { dateTime: "2027-01-12T20:00:00.0000000" }, end: { dateTime: "2027-01-12T21:00:00.0000000" }, showAs: "free" },
+    { start: { dateTime: "2027-01-12T22:00:00.0000000" }, end: { dateTime: "2027-01-12T23:00:00.0000000" }, showAs: "busy", isCancelled: true },
+    { start: { dateTime: "2027-01-14T00:00:00.0000000" }, end: { dateTime: "2027-01-15T00:00:00.0000000" }, showAs: "busy", isAllDay: true },
+  ], TZ);
+  assert.deepEqual(b.map(([s, e]) => [iso(s), iso(e)]), [
+    ["2027-01-12T17:00:00.000Z", "2027-01-12T19:00:00.000Z"],
+    ["2027-01-14T08:00:00.000Z", "2027-01-15T08:00:00.000Z"],
+  ]);
+});
+
+test("microsoft connect: token encrypted with provider context, busy read, jobs calendar + events written once", async () => {
+  const ms = fakeMicrosoft();
+  const T = { calendar: "CarsidoMechanicCalendar_m3", profile: "P" };
+  let jobs = [jobRow("aaaa1111"), jobRow("bbbb2222")];
+  const { cals, t } = msCals(ms, T, { jobsFor: async () => jobs, labelsFor: async () => ({ brakes: "Brakes" }) });
+  const now = Date.parse("2027-01-10T00:00:00Z");
+  const r = await cals.connectMicrosoft({ mechanicUserId: "m1", timeZone: TZ }, MSBODY, now);
+  assert.equal(r.calendar.kind, "microsoft");
+  assert.equal(r.calendar.hint, "mech@outlook.com");
+  assert.equal(r.calendar.writesJobs, true);
+  assert.equal(r.calendar.busyCount, 1, "busy + tentative merged, free ignored");
+  assert.match(r.calendar.calendarId, /^microsoft_[A-Za-z0-9]+$/);
+  const row = [...t(T.calendar).values()][0];
+  assert.ok(!JSON.stringify(row).includes("rt-SECRET"), "refresh token never stored in clear");
+  const ctx = JSON.parse(Buffer.from(row.tokenCt, "base64").toString()).ctx;
+  assert.deepEqual(ctx, { app: "carsido-mechanic-calendar", env: "dev", mechanicUserId: "m1", provider: "microsoft" });
+  assert.equal([...ms.calendars.values()].filter((x) => x === "Carsido jobs").length, 1);
+  assert.equal(ms.events.size, 2);
+  const ev = [...ms.events.values()][0];
+  assert.equal(ev.subject, "Carsido: Brakes");
+  assert.equal(ev.start.timeZone, "UTC");
+  assert.ok(!JSON.stringify(ev).includes("cust-x"), "no customer id in their calendar");
+  assert.match(ev.body.content, /12:00 PM to 2:00 PM/);
+  const writes = () => ms.calls.filter((c) => /\/events/.test(c.url) && c.m !== "GET").length;
+  const before = writes();
+  await cals.syncOne([...t(T.calendar).values()][0], TZ, now + 20 * 60000);
+  assert.equal(writes(), before, "nothing changed -> nothing written");
+  jobs = [jobRow("aaaa1111"), jobRow("bbbb2222", "cancelled")];
+  await cals.syncOne([...t(T.calendar).values()][0], TZ, now + 40 * 60000);
+  assert.equal(ms.events.size, 1, "cancelled job taken out of their calendar");
+});
+
+test("microsoft refresh rotation: the new refresh token is stored after every refresh", async () => {
+  const ms = fakeMicrosoft();
+  const T = { calendar: "CarsidoMechanicCalendar_m4", profile: "P" };
+  const { cals, t } = msCals(ms, T);
+  await cals.connectMicrosoft({ mechanicUserId: "m1", timeZone: TZ }, MSBODY, 0);
+  const tokenOf = () => JSON.parse(Buffer.from([...t(T.calendar).values()][0].tokenCt, "base64").toString()).p;
+  assert.equal(tokenOf(), "rt-SECRET-1", "connect sync already refreshed once and kept the rotated token");
+  await cals.syncOne([...t(T.calendar).values()][0], TZ, 20 * 60000);
+  assert.equal(tokenOf(), "rt-SECRET-2");
+  const used = ms.calls.filter((c) => c.url.endsWith("/token")).map((c) => new URLSearchParams(c.body).get("refresh_token")).filter(Boolean);
+  assert.deepEqual(used, ["rt-SECRET-0", "rt-SECRET-1"], "each refresh uses the latest token");
+  const r = await MC.refreshAccess(fakeMicrosoft({ rotate: false }).f, { refreshToken: "x", clientId: MC.MS_CLIENT_ID });
+  assert.equal(r.refreshToken, null, "no rotation -> keep the old one");
+});
+
+test("microsoft: revoked access -> Reconnect, last busy times kept; remove deletes our calendar", async () => {
+  const ms = fakeMicrosoft();
+  const T = { calendar: "CarsidoMechanicCalendar_m5", profile: "P" };
+  const { ddb, cmd, t } = fakeDdb();
+  const cals = makeCalendars({ ddb, T, cmd, fetchImpl: ms.f, env: "dev", kms: fakeKms, jobsFor: async () => [] });
+  const r = await cals.connectMicrosoft({ mechanicUserId: "m1", timeZone: TZ }, MSBODY, 0);
+  const cals2 = makeCalendars({ ddb, T, cmd, fetchImpl: fakeMicrosoft({ refreshError: { error: "invalid_grant" } }).f, env: "dev", kms: fakeKms });
+  const s = await cals2.syncOne([...t(T.calendar).values()][0], TZ, 60 * 60000);
+  assert.equal(s.error, "ms_reconnect_needed");
+  const row = [...t(T.calendar).values()][0];
+  assert.equal(row.lastError, "ms_reconnect_needed");
+  assert.equal(row.busy.length, 1);
+  assert.equal([...ms.calendars.values()].filter((x) => x === "Carsido jobs").length, 1);
+  const rm = await cals.remove("m1", r.calendar.calendarId);
+  assert.ok(rm.removed);
+  assert.match(rm.revokeHint, /account\.live\.com/);
+  assert.equal([...ms.calendars.values()].filter((x) => x === "Carsido jobs").length, 0);
+  assert.equal(t(T.calendar).size, 0);
+});
+
+test("microsoft jobs calendar: an existing 'Carsido jobs' is found again, not duplicated", async () => {
+  const ms = fakeMicrosoft({ existingJobsCal: true });
+  assert.deepEqual(await MC.ensureJobsCalendar(ms.f, "at", null), { calendarId: "old-jobs", found: true });
+  assert.deepEqual(await MC.ensureJobsCalendar(ms.f, "at", "old-jobs"), { calendarId: "old-jobs" });
+  assert.equal((await MC.ensureJobsCalendar(ms.f, "at", "gone")).calendarId, "old-jobs");
+  assert.ok(!ms.calls.some((c) => c.m === "POST"));
+});
+
 // ── onboarding: state rules, credentials, levels, activation, local pricing ──
 import { eligibility, computeLevel, badges, activationStep, licenseRequirementMet, stateRule, nameMatches, photoDecision } from "./onboarding.mjs";
 import { county, defaultRate, servicePrice, compareToLocal, countyData, countiesInState } from "./pricing.mjs";

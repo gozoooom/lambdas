@@ -482,7 +482,8 @@ try:
     DE = weekday_in(3); DG = weekday_in(6, 10)
     # ── 9. insufficient funds (4000 0000 0000 9995) -> auth_failed -> card update -> hold ──
     EEMAIL, ETOK = make_customer("e", "Emery"); E = sub_of(ETOK)
-    invoke({"action": "payments-dev-fixture", "customerUserId": E, "card": "insufficient_funds"})
+    fe = invoke({"action": "payments-dev-fixture", "customerUserId": E, "card": "insufficient_funds"})
+    ok("E's default card is 4000 0000 0000 9995 (insufficient funds)", (fe.get("customer") or {}).get("defaultPaymentMethodId"), fe)
     created["stripeCustomers"].add(tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{E}", "sk": "stripe"})["Item"]["stripeCustomerId"])
     pin_classes()
     s, r = svc(ETOK, action="submit", idempotencyKey=f"e2e-{TS}-inst-e", draft=draft(vehicle={"year": 2015, "make": "Kia", "model": "Soul"},

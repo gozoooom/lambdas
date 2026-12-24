@@ -37,7 +37,7 @@ const hmacHex = (secret, s) => createHmac("sha256", secret).update(s, "utf8").di
 // 4242 | 4000 0025 0000 3155 (3-D Secure, attached without setup) | 3155 via setup | 4000 0000 0000 0341 (attaches, charges fail)
 // | 4000 0000 0000 9995 (insufficient funds, attached without setup)
 const TEST_CARDS = { visa: "pm_card_visa", auth_required: "pm_card_authenticationRequired", auth_on_setup: "pm_card_authenticationRequiredOnSetup", decline: "pm_card_chargeCustomerFail",
-  insufficient_funds: "pm_card_visa_chargeDeclinedInsufficientFunds" };
+  insufficient_funds: "pm_card_chargeDeclinedInsufficientFunds" };
 const ATTACH_ONLY = new Set(["auth_required", "insufficient_funds"]);
 
 export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secretFor, sendEmail, lookupZip, quoteIdFor, notifyCustomer = null,

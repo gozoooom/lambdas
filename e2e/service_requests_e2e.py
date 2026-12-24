@@ -102,11 +102,12 @@ try:
         caps[c] = {"status": st, "since": "2026-12-24T00:00:00Z", "by": "staff:e2e"}
     allday = {d: [["00:00", "23:30"]] for d in ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]}
     profiles.update_item(Key={"mechanicUserId": ME},
-        UpdateExpression="SET bookingMode = :c, takingJobs = :t, standing = :a, eligibleClasses = :e, capabilities = :caps, weeklyHours = :w, dailyJobLimit = :d, homeBase = :h, serviceRadiusMiles = :r, #tz = :tz REMOVE lastLocation",
+        UpdateExpression="SET bookingMode = :c, takingJobs = :t, standing = :a, eligibleClasses = :e, capabilities = :caps, weeklyHours = :w, dailyJobLimit = :d, homeBase = :h, serviceRadiusMiles = :r, #tz = :tz, locationSharing = :ls REMOVE lastLocation",
         ExpressionAttributeNames={"#tz": "timeZone"},
         ExpressionAttributeValues={":c": "confirm", ":t": True, ":a": "active", ":e": ["tow", "detailing", "roadside_basic", "roadside_tire", "roadside_battery", "repair", "ac"],
                                    ":caps": caps, ":w": allday, ":d": 20, ":h": {"lat": Decimal("37.7749"), "lng": Decimal("-122.4194")},
-                                   ":r": 20, ":tz": "America/Los_Angeles"})
+                                   ":r": 20, ":tz": "America/Los_Angeles",
+                                   ":ls": {"enabled": True, "consentVersion": "e2e-location-v1", "at": "2026-12-24T00:00:00Z"}})  # Round 3: required to take jobs
 
     # Coverage ON for the Bay Area for this run only.
     on = json.loads(json.dumps(COV_VALUE0)); on["consumerEnabled"] = True

@@ -1,0 +1,7 @@
+{
+  "name": "zoooom-internal-service-offenders",
+  "version": "1.0.0",
+  "description": "Staff side of the service offender ledger: list offenders, lift a block/pause with a note (audited); forwards to CarsidoMechanicEngine",
+  "type": "module",
+  "main": "index.mjs"
+}

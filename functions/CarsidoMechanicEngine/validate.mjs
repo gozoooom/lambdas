@@ -158,6 +158,28 @@ export function validateConfig(key, v) {
     need(pos(v.quoteMaxWindowDays) && v.quoteMaxWindowDays <= 30, "quoteMaxWindowDays 1-30");
     need(typeof v.quoteMatchService === "string" && /^[a-z0-9_]{2,40}$/.test(v.quoteMatchService), "quoteMatchService: a service key");
     need(typeof v.emails === "boolean", "emails true/false");
+  } else if (key === "cancellationPolicy") {
+    need(pos(v.freeUntilHours) && v.freeUntilHours <= 168, "freeUntilHours 1-168");
+    need(typeof v.lateFeePct === "number" && v.lateFeePct >= 0 && v.lateFeePct <= 100, "lateFeePct 0-100");
+    need(money(v.lateFeeMinUsd) && v.lateFeeMinUsd !== null && v.lateFeeMinUsd <= 500, "lateFeeMinUsd 0-500");
+    need(Number.isInteger(v.noShowGraceMinutes) && v.noShowGraceMinutes >= 5 && v.noShowGraceMinutes <= 120, "noShowGraceMinutes 5-120");
+  } else if (key === "offenderPolicy") {
+    const side = (where, o, full) => {
+      if (full || o.windowDays !== undefined) need(Number.isInteger(o.windowDays) && o.windowDays >= 7 && o.windowDays <= 730, `${where}windowDays 7-730`);
+      if (full || o.blockAt !== undefined) need(Number.isInteger(o.blockAt) && o.blockAt >= 1 && o.blockAt <= 20, `${where}blockAt 1-20`);
+      if (full || o.warnAt !== undefined) need(Array.isArray(o.warnAt) && o.warnAt.every((n) => Number.isInteger(n) && n >= 1 && n < (o.blockAt ?? v.blockAt)), `${where}warnAt: whole numbers below blockAt`);
+      const unknown = Object.keys(o).filter((k) => !["windowDays", "warnAt", "blockAt", ...(full ? ["customer", "mechanic"] : [])].includes(k));
+      need(!unknown.length, `${where}unknown field(s) ${unknown.join(", ")}`);
+    };
+    side("", v, true);
+    for (const s of ["customer", "mechanic"]) if (v[s] !== undefined) { need(v[s] && typeof v[s] === "object", `${s}: an object`); if (v[s] && typeof v[s] === "object") side(`${s}.`, v[s], false); }
+  } else if (key === "reminders") {
+    need(Array.isArray(v.offsetsMinutes) && v.offsetsMinutes.length <= 5 && v.offsetsMinutes.every((n) => Number.isInteger(n) && n >= 15 && n <= 10080)
+      && new Set(v.offsetsMinutes).size === v.offsetsMinutes.length, "offsetsMinutes: up to 5 distinct whole minutes, 15-10080");
+    need(typeof v.email === "boolean" && typeof v.push === "boolean", "email, push: true/false");
+  } else if (key === "liveLocation") {
+    need(Number.isInteger(v.visibleMinutesBefore) && v.visibleMinutesBefore >= 0 && v.visibleMinutesBefore <= 120, "visibleMinutesBefore 0-120");
+    need(Number.isInteger(v.positionTtlMinutes) && v.positionTtlMinutes >= 10 && v.positionTtlMinutes <= 720, "positionTtlMinutes 10-720");
   } else if (key === "serviceCoverage") {
     e.push(...validateCoverage(v)); // rules in coverage.mjs (one state region OR metros + one rest)
   } else {

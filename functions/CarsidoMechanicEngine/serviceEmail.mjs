@@ -35,14 +35,16 @@ export function emailCopy(kind, p) {
       heading: "Service complete",
       body: `${p.service} for ${car} is done.${p.recordAdded ? " We added it to your car's service history." : ""} Tell us how it went.`,
       cta: "Rate your mechanic" };
-    default: return null;
+    // Round 3 (reminders, offense warnings): the caller passes its own Carsido copy.
+    default: return p.copy?.subject ? p.copy : null;
   }
 }
 
 export function renderEmail(kind, p, env) {
   const c = emailCopy(kind, p);
   if (!c) return null;
-  const url = `${SITE[env] || SITE.dev}/dashboard/service/appointments`;
+  const url = c.mechanic ? (SITE[env] || SITE.dev) : `${SITE[env] || SITE.dev}/dashboard/service/appointments`;
+  const footer = c.mechanic ? "You get this email because you take jobs on Carsido Mechanic." : "You get this email because you asked for mobile car service on Carsido.";
   const html = `<!DOCTYPE html><html lang="en"><body style="margin:0;padding:0;background:#f5f5f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111">
 <table width="100%" cellpadding="0" cellspacing="0" style="background:#f5f5f5"><tr><td align="center" style="padding:32px 12px">
 <table width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#fff;border-radius:12px">
@@ -51,9 +53,9 @@ export function renderEmail(kind, p, env) {
 <tr><td style="padding:12px 32px 0;font-size:16px;line-height:24px;color:#333">${p.firstName ? `Hi ${esc(p.firstName)},<br><br>` : ""}${esc(c.body)}</td></tr>
 <tr><td style="padding:24px 32px 32px"><a href="${url}" style="display:inline-block;background:#111;color:#fff;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:600">${esc(c.cta)}</a></td></tr>
 </table>
-<p style="font-size:12px;color:#888;margin:16px 0 0">You get this email because you asked for mobile car service on Carsido.</p>
+<p style="font-size:12px;color:#888;margin:16px 0 0">${esc(footer)}</p>
 </td></tr></table></body></html>`;
-  const text = `${p.firstName ? `Hi ${p.firstName},\n\n` : ""}${c.body}\n\n${c.cta}: ${url}\n\nYou get this email because you asked for mobile car service on Carsido.`;
+  const text = `${p.firstName ? `Hi ${p.firstName},\n\n` : ""}${c.body}\n\n${c.cta}: ${url}\n\n${footer}`;
   return { subject: c.subject, html, text };
 }
 

@@ -41,7 +41,8 @@ export function pushText(kind, p, tz) {
     case "change_approved": return { title: "Extra work approved", body: `${p.label}. The customer approved your change.`, data: { type: "change_approved", jobId: p.jobId } };
     case "change_declined": return { title: "Extra work declined", body: `${p.label}. The customer declined your change.`, data: { type: "change_declined", jobId: p.jobId } };
     case "reschedule_requested": return { title: "Reschedule requested", body: `${p.label}. The customer asked for a new time.`, data: { type: "job", jobId: p.jobId } };
-    default: return null;
+    // Round 3 (policy/reminders/reschedule): the caller builds its own text (no address, no prices).
+    default: return p.text?.title ? { title: p.text.title, body: p.text.body || "", data: p.text.data || { type: kind } } : null;
   }
 }
 

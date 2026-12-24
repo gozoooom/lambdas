@@ -44,6 +44,16 @@
  *        | approve-change | cancel | reschedule | answer}. Contract: REQUESTS-CONTRACT.md.
  *   GET|POST /ServiceVoucher                   CUSTOMER COGNITO. The $25 voucher: status | {action:"claim"}.
  *   POST /ServicePricePreview                  PUBLIC. price-preview for a signed-out intake (no voucher).
+ *   ROUND 3, backend B (Dec 24 2026, DEV; serviceExtras.mjs -> policy/offenders/reminders/liveLocation/webPush/findings):
+ *   /ServiceRequests  POST cancel {confirmLateFee?} (late -> preview first) | reschedule (after booking = proposal)
+ *                     | accept-reschedule | decline-reschedule {requestId, proposalId};  GET ?requestId=&location=1
+ *                     -> live mechanic location in the window;  GET (list) adds standing {status, offenses90d}
+ *   GET|POST /ServicePush   CUSTOMER COGNITO. {vapidPublicKey} | {action: subscribe | unsubscribe}
+ *   /MechanicSettings  set-location-sharing {enabled, consentVersion} (required to take any job)
+ *   /MechanicJobs      post-location {jobId, lat, lng, heading?, speed?} | propose-reschedule {jobId, windowStart,
+ *                      windowEnd, reason} | accept-reschedule | decline-reschedule {jobId, proposalId, reason?}
+ *                      | no-show {jobId} | findings-upload-url {jobId, contentType} | record-findings {jobId, notes,
+ *                      codes[], photoKeys[]};  send-quote takes diagnosticFeeCredit;  GET adds standing
  *
  * DIRECT INVOKE ONLY (IAM; no gateway route, so no customer or mechanic can reach these):
  *   {action:"match", request}                          rank mechanics for a booking request
@@ -51,7 +61,12 @@
  *   {action:"choose", requestId, customerUserId, choice}   wait for preferred | someone now
  *   {action:"customer-cancel", requestId, customerUserId}
  *   {action:"get-request", requestId}
- *   {action:"sweep-offers"}                            EventBridge, every minute (also expires quote requests)
+ *   {action:"sweep-offers"}                            EventBridge, every minute (also expires quote requests,
+ *                                                      sends 24 h / 2 h reminders, detects mechanic no-shows)
+ *   {action:"sweep-reminders", now?}                   the reminder part alone, with an injectable clock (tests)
+ *   {action:"offenders-list", type} | {action:"offenders-lift", type, subjectId, note, by}   staff, via
+ *                                                      ZoooomInternalServiceOffenders
+ *   {action:"offenders-standing", type, subjectId}
  *   {action:"sync-calendars"}                          EventBridge, every 15 minutes
  *   {action:"config-get", key, version?}               read a config key
  *   {action:"config-put", key, value, changedBy, note, expectVersion}   new validated version
@@ -107,6 +122,11 @@ import { SESClient, SendEmailCommand } from "@aws-sdk/client-ses";
 import { customerCaller } from "./customerAuth.mjs";
 import { makeServiceRequests } from "./serviceRequestsStore.mjs";
 import { makeEmailer } from "./serviceEmail.mjs";
+import { makeExtras } from "./serviceExtras.mjs";
+import { formatLocalTime } from "./push.mjs";
+import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { SecretsManagerClient, GetSecretValueCommand } from "@aws-sdk/client-secrets-manager";
 
 const REGION = process.env.AWS_REGION || "us-west-2";
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: REGION }), {
@@ -132,6 +152,10 @@ const tables = (context) => {
     serviceRecord: `ZoooomServiceRecord${s}`,
     vehicle: `ZoooomVehicle${s}`,
     user: `ZoooomUser${s}`,
+    // Round 3, backend B (Dec 24 2026)
+    offense: `CarsidoServiceOffense${s}`,
+    location: `CarsidoMechanicLocation${s}`,
+    webPushSub: `CarsidoWebPushSubscription${s}`,
   };
 };
 
@@ -506,6 +530,11 @@ async function settings(event, context, T, now) {
   const action = str(body.action, 40);
   const eng = (await loadConfig(ddb, T.config, "engine")).value;
 
+  if (action === "set-location-sharing") {
+    const { http = 200, ...rest } = await extrasFor(T).live.setSharing(caller.userId, body, now);
+    return reply(http, rest);
+  }
+
   if (action === "update-settings") {
     const { set, err } = validateSettings(body, eng);
     if (err.length) return reply(400, { error: "invalid_settings", details: err });
@@ -713,7 +742,8 @@ async function runMatch(T, request, now, onlyProfile = null) {
       ExpressionAttributeValues: { ":t": true, ":a": "active" },
       ExclusiveStartKey,
     }));
-    profiles.push(...(r.Items || []));
+    // Round 3: only mechanics who may take jobs (location sharing on, not paused) get offers or quote invites.
+    profiles.push(...(r.Items || []).filter((p) => !extrasFor(T).takeJobsGate(p)));
     ExclusiveStartKey = r.LastEvaluatedKey;
   } while (ExclusiveStartKey);
 
@@ -721,7 +751,8 @@ async function runMatch(T, request, now, onlyProfile = null) {
   const to = new Date(we + 86400000).toISOString();
   const mStart = monthStartIso(now);
   const candidates = await Promise.all(profiles.map(async (profile) => {
-    const jobs = await jobsBetween(T, profile.mechanicUserId, from < mStart ? from : mStart, to);
+    // request.ignoreJobId: re-checking a reschedule, the job being moved must not block itself.
+    const jobs = (await jobsBetween(T, profile.mechanicUserId, from < mStart ? from : mStart, to)).filter((j) => !request.ignoreJobId || j.jobId !== request.ignoreJobId);
     const monthKey = new Date(now).toISOString().slice(0, 7);
     const thisMonth = jobs.filter((j) => j.startAt.slice(0, 7) === monthKey).length;
     const last7 = jobs.filter((j) => Date.parse(j.startAt) >= now - 7 * 86400000 && Date.parse(j.startAt) <= now).length;
@@ -774,6 +805,12 @@ function ratingsFor(T) {
 }
 
 const ses = new SESClient({ region: REGION });
+/** A customer's email preference (ZoooomUser). Mechanic ids have no row there: null = send. */
+const prefsFor = (T) => async (userId) => {
+  const r = await ddb.send(new QueryCommand({ TableName: T.user, KeyConditionExpression: "IdUser = :u", ExpressionAttributeValues: { ":u": userId }, Limit: 1 }));
+  const u = r.Items?.[0];
+  return u ? (u.notificationPreferences || u.preferences || {}) : null;
+};
 
 /** Customer service requests (instant + quote), the voucher, completion records. */
 function serviceFor(T) {
@@ -783,15 +820,42 @@ function serviceFor(T) {
     dispatcher: () => dispatcherFor(T),
     runMatch: (request, now) => runMatch(T, request, now),
     push: makePush({ ddb, T, GetCommand, UpdateCommand }),
-    email: makeEmailer({ ses, SendEmailCommand, env: T.env, prefsFor: async (userId) => {
-      const r = await ddb.send(new QueryCommand({ TableName: T.user, KeyConditionExpression: "IdUser = :u", ExpressionAttributeValues: { ":u": userId }, Limit: 1 }));
-      const u = r.Items?.[0];
-      return u ? (u.notificationPreferences || u.preferences || {}) : null;
-    } }),
+    email: makeEmailer({ ses, SendEmailCommand, env: T.env, prefsFor: prefsFor(T) }),
     photoUrl: (k) => identityFor(T).photoUrl(k),
     coverage: { lookupZip, check: async (zip) => checkZip((await loadConfig(ddb, T.config, COVERAGE_KEY)).value, zip) },
     county: countyRow,
+    extras: () => extrasFor(T),
   });
+}
+
+// ── Round 3, backend B: policy, offenders, reminders, live location, web push, findings ──
+const s3 = new S3Client({ region: REGION });
+const secrets = new SecretsManagerClient({ region: REGION });
+const extrasCache = new Map();
+function extrasFor(T) {
+  if (extrasCache.has(T.env)) return extrasCache.get(T.env);
+  const bucket = `carsido-mechanic-credentials-${T.env}-754623618539`;
+  const x = makeExtras({
+    ddb, T, env: T.env, cmd: { GetCommand, PutCommand, QueryCommand, UpdateCommand, DeleteCommand, TransactWriteCommand },
+    loadAll: (keys) => loadAll(ddb, T.config, keys), getProfile: (id) => getProfile(T, id),
+    runMatchFor: (request, now, profile) => runMatch(T, request, now, profile),
+    dispatcher: () => dispatcherFor(T),
+    pushMechanic: makePush({ ddb, T, GetCommand, UpdateCommand }),
+    email: makeEmailer({ ses, SendEmailCommand, env: T.env, prefsFor: prefsFor(T) }),
+    getSecret: async (name) => (await secrets.send(new GetSecretValueCommand({ SecretId: name }))).SecretString,
+    presignPut: (key, type) => getSignedUrl(s3, new PutObjectCommand({ Bucket: bucket, Key: key, ContentType: type }), { expiresIn: 600 }),
+    presignGet: (key) => getSignedUrl(s3, new GetObjectCommand({ Bucket: bucket, Key: key }), { expiresIn: 3600 }),
+    headObject: async (key) => !!(await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))),
+    labelsOf: (keys) => serviceFor(T).labelsOf(keys),
+    formatLocalTime,
+    writeRecord: (row, job, now, opts) => serviceFor(T).writeServiceRecord(row, job, now, opts),
+    onRequestEnded: (row, status, now) => serviceFor(T).hooks.onRequestEnded(row, status, now),
+    // Backend A (payments) plugs its late-fee charge in here: chargeLateFee(requestId, reason, amount) -> {status, ...}.
+    // Until then a late fee is recorded on the request as lateFee.status "pending_charge".
+    chargeLateFee: null,
+  });
+  extrasCache.set(T.env, x);
+  return x;
 }
 
 async function serviceHttp(event, context, T, now, path) {
@@ -804,6 +868,10 @@ async function serviceHttp(event, context, T, now, path) {
   if (!caller.ok) return reply(401, { error: caller.reason, detail: caller.detail });
   const body = event.httpMethod === "POST" ? JSON.parse(event.body || "{}") : {};
   const svc = serviceFor(T);
+  if (path.endsWith("/ServicePush")) {
+    const { http = 200, ...rest } = await extrasFor(T).webPush.http(event.httpMethod, caller, body, now);
+    return reply(http, rest);
+  }
   const r = path.endsWith("/ServiceVoucher")
     ? await svc.voucherHttp(event.httpMethod, caller, body, now)
     : await svc.customerHttp(event.httpMethod, caller, event.queryStringParameters || {}, body, now);
@@ -848,10 +916,28 @@ async function mechanicJobs(event, context, T, now) {
     const to = Date.parse(q.to) || now + 14 * 86400000;
     if (to - from > 62 * 86400000) return reply(400, { error: "range at most 62 days" });
     const mine = await d.myOffersAndJobs(caller.userId, new Date(from).toISOString(), new Date(to).toISOString(), now);
-    return reply(200, { ...mine, quoteRequests: await serviceFor(T).quoteRequestsFor(caller.userId, now) });
+    return reply(200, { ...mine, quoteRequests: await serviceFor(T).quoteRequestsFor(caller.userId, now),
+      standing: await extrasFor(T).offenders.standing("mechanic", caller.userId, now) });
   }
 
   const action = str(body.action, 40);
+  // Round 3: paused for offenses / location sharing off -> cannot take jobs.
+  if (action === "accept-offer" || action === "send-quote") {
+    const gate = extrasFor(T).takeJobsGate(await getProfile(T, caller.userId));
+    if (gate) return reply(gate === "mechanic_paused" ? 403 : 409, { error: gate });
+  }
+  if (["post-location", "propose-reschedule", "accept-reschedule", "decline-reschedule", "no-show", "findings-upload-url", "record-findings"].includes(action)) {
+    const x = extrasFor(T);
+    let r;
+    if (action === "post-location") r = await x.live.post(caller.userId, await getProfile(T, caller.userId), body, now);
+    else if (action === "propose-reschedule") r = await x.policy.mechanicPropose(caller.userId, body, now);
+    else if (action === "accept-reschedule" || action === "decline-reschedule") r = await x.policy.mechanicRespond(caller.userId, body, action === "accept-reschedule", now);
+    else if (action === "no-show") r = await x.policy.customerNoShow(caller.userId, body, now);
+    else if (action === "findings-upload-url") r = await x.findings.uploadUrl(caller.userId, body);
+    else r = await x.findings.record(caller.userId, body, now);
+    const { http = 200, ...rest } = r;
+    return http === 204 ? { statusCode: 204, headers: CORS, body: "" } : reply(http, rest);
+  }
   if (["send-quote", "decline-request", "ask-question", "request-change"].includes(action)) {
     const svc = serviceFor(T);
     const r = await svc.mechanicAction(action, caller.userId, body, now);
@@ -864,11 +950,16 @@ async function mechanicJobs(event, context, T, now) {
   let r;
   if (action === "accept-offer") r = await withFlush(d, (x) => x.accept(id, caller.userId, now));
   else if (action === "decline-offer") r = await withFlush(d, (x) => x.decline(id, caller.userId, str(body.reason, 200), now));
-  else if (action === "job-status") r = await withFlush(d, (x) => x.setJobStatus(id, caller.userId, str(body.status, 20), now));
+  else if (action === "job-status") {
+    r = await withFlush(d, (x) => x.setJobStatus(id, caller.userId, str(body.status, 20), now));
+    // Live location ends at arrival: the latest position is deleted (TTL would also clear it).
+    if ((r.http || 200) < 300 && ["arrived", "in_progress", "completed"].includes(str(body.status, 20))) await extrasFor(T).live.clear(id);
+  }
   else if (action === "cancel-job") r = await withFlush(d, (x) => x.mechanicCancel(id, caller.userId, str(body.reason, 300), now));
   else if (action === "rate-customer") r = await ratingsFor(T).rate("mechanic", id, caller.userId,
     { customerStars: body.customerStars, tags: body.tags, comment: body.comment }, now);
-  else return reply(400, { error: "unknown_action", actions: ["accept-offer", "decline-offer", "job-status", "cancel-job", "rate-customer", "send-quote", "decline-request", "ask-question", "request-change"] });
+  else return reply(400, { error: "unknown_action", actions: ["accept-offer", "decline-offer", "job-status", "cancel-job", "rate-customer", "send-quote", "decline-request", "ask-question", "request-change",
+    "post-location", "propose-reschedule", "accept-reschedule", "decline-reschedule", "no-show", "findings-upload-url", "record-findings"] });
   const { http = 200, ...rest } = r;
   if (rest.job) { const { customerUserId, ...job } = rest.job; rest.job = job; } // mechanic never gets the customer id
   return reply(http, rest);
@@ -904,8 +995,23 @@ async function direct(event, T, now, context) {
     }
     case "sweep-offers": {
       const offers = await withFlush(dispatcherFor(T), (d) => d.sweep(now));
-      return { ...offers, ...(await serviceFor(T).sweepQuotes(now)) };
+      const quotes = await serviceFor(T).sweepQuotes(now);
+      let rem = {};
+      try { rem = await extrasFor(T).reminders.sweep(now); } catch (e) { console.warn("reminders.sweep", e.message); rem = { remindersError: e.message }; }
+      return { ...offers, ...quotes, ...rem };
     }
+    case "sweep-reminders": {
+      // Injectable clock for tests: IAM direct invoke only (no gateway route reaches this).
+      const at = event.now ? Date.parse(event.now) : now;
+      if (!Number.isFinite(at)) return { error: "now must be an ISO time" };
+      return extrasFor(T).reminders.sweep(at);
+    }
+    case "offenders-list":
+      return extrasFor(T).offenders.list(str(event.type, 20), now, Number(event.limit) || 100);
+    case "offenders-lift":
+      return extrasFor(T).offenders.lift(str(event.type, 20), str(event.subjectId, 80), str(event.note, 500), str(event.by, 120), now);
+    case "offenders-standing":
+      return extrasFor(T).offenders.standing(str(event.type, 20), str(event.subjectId, 80), now);
     case "sync-calendars":
       return calendarsFor(T).sweep(now, async (id) => (await getProfile(T, id))?.timeZone,
         () => (context?.getRemainingTimeInMillis ? context.getRemainingTimeInMillis() : Infinity));
@@ -976,7 +1082,7 @@ export const handler = async (event, context) => {
     if (path.endsWith("/MechanicCalendar") && event.httpMethod === "GET") return await calendarFeed(event, T, now);
     if (path.endsWith("/MechanicSettings")) return await settings(event, context, T, now);
     if (path.endsWith("/MechanicJobs")) return await mechanicJobs(event, context, T, now);
-    if (path.endsWith("/ServiceRequests") || path.endsWith("/ServiceVoucher") || path.endsWith("/ServicePricePreview")) return await serviceHttp(event, context, T, now, path);
+    if (path.endsWith("/ServiceRequests") || path.endsWith("/ServiceVoucher") || path.endsWith("/ServicePricePreview") || path.endsWith("/ServicePush")) return await serviceHttp(event, context, T, now, path);
     return reply(404, { error: "not_found" });
   } catch (e) {
     if (e instanceof SyntaxError) return reply(400, { error: "invalid_json" });

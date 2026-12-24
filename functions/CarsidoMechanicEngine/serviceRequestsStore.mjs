@@ -17,6 +17,10 @@
  *
  * PRIVACY. The exact address lives in `privateAddress` (never in `request`, which offers
  * show) and reaches only the booked job. A mechanic sees ZIP + city before booking.
+ *
+ * ROUND 3 (backend B, Dec 24 2026): `extras()` (serviceExtras.mjs) brings the cancellation policy +
+ * reschedule proposals (policy.mjs), offender standing (offenders.mjs), reminders (reminders.mjs),
+ * live location (liveLocation.mjs), customer web push (webPush.mjs) and diagnostic findings (findings.mjs).
  */
 import { randomUUID, createHash } from "node:crypto";
 import {
@@ -26,6 +30,8 @@ import {
 } from "./serviceRequests.mjs";
 import { deriveStats } from "./ratings.mjs";
 import { formatLocalTime } from "./push.mjs";
+import { cancelDecision, proposalView, appointmentStart } from "./policy.mjs";
+import { needsDiagnosis, cleanCredit, withDiagnosticCredit } from "./findings.mjs";
 
 const iso = (t) => new Date(t).toISOString();
 const str = (v, max = 120) => (typeof v === "string" ? v.trim().slice(0, max) : undefined);
@@ -34,7 +40,8 @@ const quoteIdFor = (requestId, mechanicUserId) => `q_${createHash("sha256").upda
 const err = (http, error, extra = {}) => ({ http, error, ...extra });
 const VOUCHER = "voucher";
 
-export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatcher, runMatch, push, email, photoUrl, coverage, county }) {
+export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatcher, runMatch, push, email, photoUrl, coverage, county, extras = () => null }) {
+  const cpush = (id, kind, data) => extras()?.notifyCustomer(id, kind, data).catch(() => null);
   const { GetCommand, PutCommand, QueryCommand, UpdateCommand, TransactWriteCommand, BatchGetCommand } = cmd;
   const outbox = [];
   const pushLater = (mechanicUserId, kind, payload) => outbox.push({ mechanicUserId, kind, payload });
@@ -88,7 +95,8 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
   const TL_KINDS = new Set(["created", "matching", "awaiting_quote", "quote_sent", "quote_declined", "question", "answer", "booked",
     "no_match", "no_mechanic", "cancelled", "expired", "declined", "reschedule_requested", "rescheduled", "change_requested",
     "change_approved", "change_declined", "en_route", "arrived", "in_progress", "completed", "record_added", "voucher_reserved",
-    "voucher_released", "voucher_redeemed", "mechanic_cancelled_rebooking"]);
+    "voucher_released", "voucher_redeemed", "mechanic_cancelled_rebooking", "reschedule_proposed", "reschedule_accepted",
+    "reschedule_declined", "no_show", "customer_no_show", "late_fee", "late_fee_waived", "findings_recorded"]);
   function timelineView(row, job) {
     const out = [];
     const push1 = (e) => {
@@ -96,11 +104,11 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
       if (!TL_KINDS.has(kind)) return;
       if (kind === "matching" && out.some((x) => x.kind === "matching")) return;
       const v = { kind, at: e.at };
-      for (const f of ["version", "text", "by", "reason", "amount", "serviceRecordId"]) if (e[f] !== undefined && e[f] !== null) v[f] = e[f];
+      for (const f of ["version", "text", "by", "reason", "amount", "serviceRecordId", "from", "to"]) if (e[f] !== undefined && e[f] !== null) v[f] = e[f];
       out.push(v);
     };
     for (const e of row.timeline || []) push1(e);
-    for (const e of job?.timeline || []) if (["en_route", "arrived", "in_progress", "completed"].includes(e.kind)) push1(e);
+    for (const e of job?.timeline || []) if (["en_route", "arrived", "in_progress", "completed", "customer_no_show"].includes(e.kind)) push1(e);
     return out.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
   }
 
@@ -113,18 +121,35 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
     return {
       quoteId: quoteIdFor(row.requestId, q.mechanicUserId), version: q.version, lines: q.lines, subtotal: q.total, total: q.total,
       diagnosticOnly: !!q.diagnosticOnly, slotStart: q.slotStart, slotEnd: q.slotEnd, note: q.note || null, expiresAt: q.expiresAt,
+      diagnosticFeeCredit: q.diagnosticFeeCredit || 0,
       mechanic: await mechanicCard(q.mechanicUserId),
     };
   }
 
   async function summary(row, job) {
+    const now = Date.now();
+    const live = QUOTE_OPEN.has(row.status) ? liveQuotes(row, now) : [];
     return {
       requestId: row.requestId, createdAt: row.createdAt, updatedAt: row.updatedAt, status: customerStatus(row, job), mode: row.mode,
       services: await labelsOf(row.draft.serviceTypes), serviceTypes: row.draft.serviceTypes,
       vehicle: publicVehicle(row.draft.vehicle), windowStart: row.draft.windowStart, windowEnd: row.draft.windowEnd, slotLabel: row.draft.slotLabel || null,
       appointment: job && job.status !== "cancelled" ? { start: job.startAt, end: job.endAt } : null,
       total: row.pricing?.total ?? null,
+      // Round 3: symptom requests are titled "<symptom> · <car>", tagged "Needs diagnosis", safety icon if flags,
+      // status line "<quoteCount> quotes · expires in N h".
+      symptom: row.draft.symptom || null, needsDiagnosis: needsDiagnosis(row), safetyFlags: row.draft.safetyFlags || [],
+      quoteCount: live.length, expiresAt: QUOTE_OPEN.has(row.status) ? row.offerExpiresAt || null : null,
     };
+  }
+
+  /** What cancelling would cost right now (the UI shows it before the customer confirms). */
+  async function cancellationView(row, job, now) {
+    if (!job || !["booked", "en_route", "arrived"].includes(job.status)) return null;
+    const { cancellationPolicy } = await loadAll(["cancellationPolicy"]);
+    const cp = cancellationPolicy.value;
+    const d = cancelDecision(row, job, now, cp);
+    return { freeUntil: iso(appointmentStart(row, job) - cp.freeUntilHours * 3600000), lateFeeIfCancelledNow: d.fee, waived: d.waived,
+      freeUntilHours: cp.freeUntilHours };
   }
 
   async function detail(row, now) {
@@ -152,6 +177,10 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
         total: job.pendingChange.total, note: job.pendingChange.note || null } : null,
       record: row.record || null,
       voucher: vrow ? { status: vrow.status, amount: vrow.amount ?? null, reason: vrow.reason || null } : null,
+      rescheduleProposal: proposalView(job?.rescheduleProposal),
+      cancellation: await cancellationView(row, job, now),
+      lateFee: row.lateFee ? { amount: row.lateFee.amount, currency: "USD", reason: row.lateFee.reason, status: row.lateFee.status, at: row.lateFee.at } : null,
+      findings: extras() ? await extras().findings.view(row) : null,
       timeline: timelineView(row, job),
       noPaymentTaken: true,
     };
@@ -201,6 +230,10 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
       const job = await getJob(existing.jobId);
       return { http: 200, requestId, status: customerStatus(existing, job), mode: existing.mode, pricing: existing.pricing || null, idempotent: true };
     }
+    if (extras()) {
+      const st = await extras().offenders.standing("customer", caller.userId, now);
+      if (st.status === "blocked") return err(403, "customer_blocked", { standing: st });
+    }
     const cfg = await loadAll(["services", "engine", "serviceRequests", "voucher"]);
     const { draft, errors } = validateDraft(b.draft, cfg.services.value, cfg.engine.value, cfg.serviceRequests.value, now);
     if (errors.length) return err(400, "invalid_draft", { details: errors });
@@ -238,6 +271,7 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
         await d.flush();
         const row = await getRow(requestId);
         const job = await getJob(row?.jobId);
+        if (!job) await cpush(caller.userId, "request_sent", { requestId });
         return { http: 201, requestId, status: customerStatus(row || { status: r.status }, job), mode: "instant", pricing: row?.pricing || base.pricing };
       } catch (e) {
         if (ccf(e)) return submit(caller, b, now); // a parallel retry created it first
@@ -265,6 +299,7 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
       pushLater(id, "quote_request", { requestId, serviceTypes: matchOn });
     }
     await flush();
+    if (invites.length) await cpush(caller.userId, "request_sent", { requestId });
     return { http: 201, requestId, status: row.status, mode: "quote" };
   }
 
@@ -326,6 +361,7 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
     },
     async onBooked(row, job, now) {
       if (row.kind !== "service") return;
+      if (extras()) await extras().reminders.arm(row.requestId, job.startAt, now).catch((e) => console.warn("reminders.arm", e.message));
       if (row.voucher?.status === "reserved") await update(row.requestId, { updatedAt: iso(now) }, { timeline: [ev("voucher_reserved", now, { amount: row.voucher.amount })] }).catch(() => {});
       const { serviceRequests } = await loadAll(["serviceRequests"]);
       if (!serviceRequests.value.emails) return;
@@ -338,6 +374,7 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
     /** no_match / cancelled: give a reserved voucher back. */
     async onRequestEnded(row, status, now) {
       if (row.kind !== "service") return;
+      if (extras()) await extras().reminders.disarm(row.requestId).catch(() => {});
       const fresh = await getRow(row.requestId);
       if (fresh?.voucher?.status !== "reserved") return;
       await releaseVoucher(fresh, status, now);
@@ -346,6 +383,15 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
       if (job.kind !== "service") return;
       await completeService(job, now);
     },
+    // Round 3 (backend B)
+    bookGate: (profile) => (extras() ? extras().takeJobsGate(profile) : null),
+    async customerPush(customerUserId, kind, payload) {
+      const map = { job_booked: "booked", mechanic_on_the_way: "on_the_way", mechanic_arrived: "arrived", job_completed_rate: "completed",
+        no_match: "no_mechanic", mechanic_cancelled_rebooking: "rebooking" };
+      if (!map[kind] || !extras()) return null;
+      return cpush(customerUserId, map[kind], { requestId: payload?.requestId });
+    },
+    onMechanicCancel: (job, hoursBefore, reason, now) => (extras() ? extras().policy.onMechanicCancel(job, hoursBefore, reason, now) : null),
   };
 
   async function releaseVoucher(row, why, now) {
@@ -394,23 +440,39 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
   }
 
   /** One row in ZoooomServiceRecord, only for a car this customer has in their garage. */
-  async function writeServiceRecord(row, job, now) {
+  /** opts.kind "diagnosis" (Round 3): a "Diagnosis" record from the findings; a repeat REPLACES it (same id). */
+  async function writeServiceRecord(row, job, now, opts = {}) {
     const vin = (row.draft.vehicle.garageVehicleId || row.draft.vehicle.vin || "").toUpperCase();
     if (!vin) return null;
     const v = (await ddb.send(new GetCommand({ TableName: T.vehicle, Key: { vin, userId: row.customerUserId } }))).Item;
     if (!v) return null; // not the customer's car: no record
-    const serviceId = serviceRecordIdFor(job.jobId);
+    const diag = opts.kind === "diagnosis";
+    const serviceId = serviceRecordIdFor(diag ? `${job.jobId}|diagnosis` : job.jobId);
     const date = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(now));
     const labels = await labelsOf(row.draft.serviceTypes);
     const approved = (job.changes || []).filter((c) => c.status === "approved").flatMap((c) => c.lines);
     const details = [...new Set([...(row.pricing?.lines || []), ...approved].filter((l) => ["labor", "parts"].includes(l.kind)).map((l) => l.label))];
     const mileage = Number.isFinite(row.draft.vehicle.mileage) ? row.draft.vehicle.mileage : 0;
-    const item = {
+    const item = diag ? {
+      serviceId, vehicleId: vin, userId: row.customerUserId, date, serviceType: "Diagnosis", mileage,
+      serviceDetails: [opts.findings.notes.slice(0, 500), ...opts.findings.codes.map((c) => `Code ${c}`)], codes: opts.findings.codes,
+      mechanicId: job.masterMechanicId || "NONE", source: "carsido_mobile_mechanic", recordKind: "diagnosis", jobId: job.jobId, requestId: row.requestId,
+      createdAt: iso(now),
+    } : {
       serviceId, vehicleId: vin, userId: row.customerUserId, date,
       serviceType: labels.filter((l) => l !== "Something else").join(", ") || "Mobile mechanic service",
       mileage, serviceDetails: details.length ? details : labels, mechanicId: job.masterMechanicId || "NONE",
       source: "carsido_mobile_mechanic", jobId: job.jobId, requestId: row.requestId, createdAt: iso(now),
     };
+    if (diag) {
+      // Replace (same deterministic id), then link once on the garage car.
+      await ddb.send(new PutCommand({ TableName: T.serviceRecord, Item: item }));
+      await ddb.send(new UpdateCommand({ TableName: T.vehicle, Key: { vin, userId: row.customerUserId },
+        UpdateExpression: "SET serviceRecords = list_append(if_not_exists(serviceRecords, :e), :id)",
+        ConditionExpression: "attribute_exists(vin) AND NOT contains(serviceRecords, :sid)",
+        ExpressionAttributeValues: { ":e": [], ":id": [serviceId], ":sid": serviceId } })).catch((e) => { if (e.name !== "ConditionalCheckFailedException") throw e; });
+      return { serviceRecordId: serviceId, vehicleId: vin, kind: "diagnosis" };
+    }
     const lastDate = !v.lastServiceDate || v.lastServiceDate < date ? date : v.lastServiceDate;
     const curMiles = parseInt(v.mileage, 10) || 0;
     try {
@@ -485,11 +547,24 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
 
     if (action === "cancel") {
       if (row.status === "cancelled") return { http: 200, idempotent: true, request: await detail(row, now) };
+      // Round 3: inside cancellationPolicy.freeUntilHours a cancel costs a late fee; without
+      // confirmLateFee:true the answer is a PREVIEW (nothing is cancelled).
+      const chk = extras() ? await extras().policy.cancelCheck(row, b, now) : { decision: null };
+      if (chk.preview) return { http: 200, preview: true, lateFee: chk.preview, request: await detail(row, now) };
       const r = await d.customerCancel(row.requestId, caller.userId, now);
       await d.flush();
       if (r.error) return err(409, r.error === "too_late_to_cancel" ? "too_late_to_cancel" : r.error, r);
       if (str(b.reason, 200)) await update(row.requestId, { cancelReason: str(b.reason, 200) }).catch(() => {});
-      return { http: 200, request: await detail(await getRow(row.requestId), now) };
+      const after = extras() ? await extras().policy.afterCustomerCancel(row, chk.decision, now) : { lateFee: null };
+      return { http: 200, lateFee: after.lateFee ? { amount: after.lateFee.amount, currency: "USD", status: after.lateFee.status } : null,
+        lateFeeWaived: !!after.waived, request: await detail(await getRow(row.requestId), now) };
+    }
+
+    if (action === "accept-reschedule" || action === "decline-reschedule") {
+      if (!extras()) return err(503, "not_available");
+      const r = await extras().policy.customerRespond(row, b, action === "accept-reschedule", now);
+      if (r.error) return r;
+      return { http: 200, ...(r.idempotent ? { idempotent: true } : {}), request: await detail(await getRow(row.requestId), now) };
     }
 
     if (action === "approve-change") {
@@ -512,6 +587,9 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
         const vline = (row.pricing.lines || []).find((l) => l.kind === "voucher");
         set.pricing = { ...row.pricing, lines: [...row.pricing.lines.filter((l) => l.kind !== "voucher"), ...pc.lines, ...(vline ? [vline] : [])],
           subtotal, total: Math.round(Math.max(0, subtotal + (vline ? vline.amount : 0)) * 100) / 100, changeVersions: [...(row.pricing.changeVersions || []), version] };
+        // Round 3: a repair approved on the diagnostic visit gets the accepted quote's diagnosticFeeCredit (once).
+        const credit = row.acceptedQuote && row.quotes?.[row.acceptedQuote.mechanicUserId]?.diagnosticFeeCredit;
+        if (credit > 0) set.pricing = withDiagnosticCredit(set.pricing, credit);
       }
       await update(row.requestId, set, { timeline: [ev(decision === "approved" ? "change_approved" : "change_declined", now, { version })] });
       pushLater(job.mechanicUserId, decision === "approved" ? "change_approved" : "change_declined", { jobId: job.jobId, serviceTypes: row.request.serviceTypes });
@@ -529,12 +607,12 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
         await update(row.requestId, { draft: { ...row.draft, ...win }, request: { ...row.request, windowStart: win.windowStart, windowEnd: win.windowEnd }, updatedAt: iso(now) },
           { cond: "#s = :st", values: { ":st": row.status }, opKey, timeline: [ev("rescheduled", now, { by: "customer" })] });
       } else if (row.jobId && row.status === "booked") {
-        const job = await getJob(row.jobId);
-        if (!job || !["booked", "en_route"].includes(job.status)) return err(409, "too_late_to_reschedule");
-        await update(row.requestId, { rescheduleRequest: { status: "pending", ...win, at: iso(now) }, updatedAt: iso(now) },
-          { opKey, timeline: [ev("reschedule_requested", now, { by: "customer" })] });
-        pushLater(job.mechanicUserId, "reschedule_requested", { jobId: job.jobId, serviceTypes: row.request.serviceTypes });
-        await flush();
+        // Round 3: a PROPOSAL the mechanic accepts or declines (policy.mjs); inside 24 h it is an offense (no fee).
+        if (!extras()) return err(503, "not_available");
+        const r = await extras().policy.customerPropose(row, { ...win, reason: b.reason }, now);
+        if (r.error) return r;
+        if (opKey) await update(row.requestId, { updatedAt: iso(now) }, { opKey }).catch(() => {});
+        return { http: 200, lateOffense: r.lateOffense, request: await detail(await getRow(row.requestId), now) };
       } else return err(409, "request_closed");
       return { http: 200, request: await detail(await getRow(row.requestId), now) };
     }
@@ -553,7 +631,7 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
       await flush();
       return { http: 200, request: await detail(await getRow(row.requestId), now) };
     }
-    return err(400, "unknown_action", { actions: ["price-preview", "submit", "accept-quote", "decline-quote", "approve-change", "cancel", "reschedule", "answer"] });
+    return err(400, "unknown_action", { actions: ["price-preview", "submit", "accept-quote", "decline-quote", "approve-change", "cancel", "reschedule", "accept-reschedule", "decline-reschedule", "answer"] });
   }
 
   async function list(customerUserId) {
@@ -583,9 +661,16 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
       if (q.requestId) {
         const row = await getRow(str(q.requestId, 80));
         if (!mine(row, caller.userId)) return err(404, "not_found");
+        // Round 3: live mechanic location, only inside the window, only for this customer's booked request.
+        if (q.location === "1" || q.location === "true") {
+          if (!extras()) return { http: 200, location: null, availableAt: null, reason: "not_available" };
+          const job = row.status === "booked" ? await getJob(row.jobId) : null;
+          return { http: 200, ...(await extras().live.forCustomer(row, job, now)) };
+        }
         return { http: 200, request: await detail(row, now) };
       }
-      return { http: 200, requests: await list(caller.userId) };
+      const standing = extras() ? await extras().offenders.standing("customer", caller.userId, now) : { status: "ok", offenses90d: 0 };
+      return { http: 200, requests: await list(caller.userId), standing };
     }
     const action = str(b.action, 40);
     if (action === "price-preview") return pricePreview(caller, b, now);
@@ -627,7 +712,7 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
         windowStart: row.draft.windowStart, windowEnd: row.draft.windowEnd, slotLabel: row.draft.slotLabel || null, status,
         questions: (row.questions || []).filter((x) => x.from === "customer" || x.mechanicUserId === mechanicUserId).map((x) => ({ at: x.at, from: x.from, text: x.text })),
         myQuote: q ? { version: q.version, status: myQuoteStatus, lines: q.lines, total: q.total, diagnosticOnly: !!q.diagnosticOnly,
-          slotStart: q.slotStart, slotEnd: q.slotEnd, note: q.note || null, expiresAt: q.expiresAt } : null,
+          slotStart: q.slotStart, slotEnd: q.slotEnd, note: q.note || null, expiresAt: q.expiresAt, diagnosticFeeCredit: q.diagnosticFeeCredit || 0 } : null,
       });
     }
     return out.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
@@ -665,6 +750,7 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
           ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":pc": pc, ":now": iso(now), ":me": mechanicUserId, ":p": "pending" } }));
       } catch (e) { if (ccf(e)) return err(409, "change_pending"); throw e; }
       await update(job.requestId, { updatedAt: iso(now) }, { timeline: [ev("change_requested", now, { version: pc.version, amount: pc.total })] });
+      await cpush(job.customerUserId, "change_requested", { requestId: job.requestId });
       return { http: 200, jobId: job.jobId, pendingChange: pc };
     }
 
@@ -681,11 +767,14 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
     if (action === "send-quote") {
       const v = validateLines(b.lines, sr);
       if (v.errors.length) return err(400, "invalid_lines", { details: v.errors });
+      const cr = cleanCredit(b.diagnosticFeeCredit, v.total);
+      if (cr.error) return err(400, "invalid_credit", { details: [cr.error] });
       const se = slotError(b.slotStart, b.slotEnd, row.draft, now);
       if (se) return err(se === "slot_outside_window" ? 409 : 400, se);
       const prev = row.quotes?.[mechanicUserId];
       const q = nextQuote(prev, { lines: v.lines, total: v.total, diagnosticOnly: b.diagnosticOnly, slotStart: new Date(b.slotStart).toISOString(),
         slotEnd: new Date(b.slotEnd).toISOString(), note: b.note }, sr, now);
+      if (cr.credit > 0) q.diagnosticFeeCredit = cr.credit;
       const quotes = { ...(row.quotes || {}), [mechanicUserId]: q };
       const deadline = Math.max(...liveQuotes({ quotes }, now).map((x) => Date.parse(x.expiresAt)));
       const wasReady = row.status === "quote_ready";
@@ -700,6 +789,7 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
       } catch (e) { if (ccf(e)) return err(409, "request_changed_retry"); throw e; }
       await ddb.send(new UpdateCommand({ TableName: T.quoteInvite, Key: { mechanicUserId, requestId }, UpdateExpression: "SET #s = :q, quotedAt = :now",
         ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":q": "quoted", ":now": iso(now) } }));
+      if (!wasReady) await cpush(row.customerUserId, "quote_ready", { requestId });
       if (!wasReady && sr.emails) {
         await email("quote_ready", row.customerEmail, row.customerUserId, { firstName: row.customerFirstName,
           service: (await labelsOf(row.draft.serviceTypes)).join(" + ") || "your request", vehicle: row.draft.vehicle, total: q.total });
@@ -762,5 +852,6 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
     return { quotesSwept: out.length, quoteResults: out };
   }
 
-  return { hooks, customerHttp, voucherHttp, pricePreview, quoteRequestsFor, mechanicAction, sweepQuotes, flush, completeService, getVoucher };
+  return { hooks, customerHttp, voucherHttp, pricePreview, quoteRequestsFor, mechanicAction, sweepQuotes, flush, completeService, getVoucher,
+    writeServiceRecord, labelsOf };
 }

@@ -328,6 +328,23 @@ export const DEFAULT_CONFIG = {
     emails: true,               // quote_ready / booked / completed emails to the customer
   },
 
+  // ── ROUND 3, backend B (user decisions 6-12, Dec 24 2026) ────────────────
+  // Cancellation: free until freeUntilHours before the start. Inside it a customer cancel or
+  // no-show costs max(lateFeeMinUsd, lateFeePct% of the estimate subtotal), charged on the
+  // mechanic's account (backend A); a customer late reschedule is an offense with no fee; a
+  // mechanic late cancel / no-show is a mechanic offense and the customer is re-dispatched.
+  // noShowGraceMinutes: how long the mechanic waits at the car before "no-show" (and how long
+  // after the start a mechanic who never left counts as a no-show).
+  cancellationPolicy: { freeUntilHours: 24, lateFeePct: 50, lateFeeMinUsd: 25, noShowGraceMinutes: 15 },
+  // Offenders: rolling window; warn at the listed counts; block (customer) / pause (mechanic)
+  // at blockAt until staff lift it with a note. `customer` / `mechanic` override per side.
+  offenderPolicy: { windowDays: 90, warnAt: [1, 2], blockAt: 3, customer: {}, mechanic: {} },
+  // Reminders before the start (minutes), email + push to both sides.
+  reminders: { offsetsMinutes: [1440, 120], email: true, push: true },
+  // Live location: the customer sees the mechanic from visibleMinutesBefore the start until
+  // arrival; positions expire after positionTtlMinutes and are never kept after the job.
+  liveLocation: { visibleMinutesBefore: 20, positionTtlMinutes: 120 },
+
   // ── SERVICE COVERAGE (user, Dec 23 2026) ─────────────────────────────────
   // Where the CONSUMER mobile-mechanic service is shown. The mechanic app is live
   // everywhere; customers only see booking where coverage is on. ALL OFF by default:

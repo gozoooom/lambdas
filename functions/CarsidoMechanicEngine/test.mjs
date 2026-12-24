@@ -1398,3 +1398,221 @@ test("completion is idempotent: ONE service record, voucher redeemed once, one e
   await svc.completeService({ ...job, jobId: "job_y", requestId: "srq_2" }, ST0);
   assert.equal(tables.SRQ.size, 1);
 });
+
+// ══ Round 3, backend B (Dec 24 2026): policy, offenders, reminders, live location, web push, findings ══
+import { isLate, lateFeeAmount, cancelDecision, customerNoShowCheck, mechanicNoShow, proposalWindowErrors, appointmentStart } from "./policy.mjs";
+import { computeStanding, consequence, effectivePolicy, offenseCopy } from "./offenders.mjs";
+import { planFor, dueItems, makeReminders, reminderCopy } from "./reminders.mjs";
+import { locationWindow, cleanPosition, sharingOn } from "./liveLocation.mjs";
+import { encryptPayload, decryptPayload, vapidAuth, generateVapidKeys, cleanSubscription, customerPushText, b64u, unb64u } from "./webPush.mjs";
+import { needsDiagnosis, cleanCredit, withDiagnosticCredit, cleanFindings } from "./findings.mjs";
+import { mechanicText } from "./serviceExtras.mjs";
+import { createECDH, randomBytes, verify as cverify, createPublicKey } from "node:crypto";
+
+const R3CP = DEFAULT_CONFIG.cancellationPolicy;
+const R3T0 = Date.parse("2027-01-12T18:00:00.000Z"); // appointment start
+const R3HR = 3600000;
+
+test("policy: free until exactly 24 h before; late inside", () => {
+  assert.equal(isLate(R3T0, R3T0 - 24 * R3HR, R3CP), false);
+  assert.equal(isLate(R3T0, R3T0 - 24 * R3HR + 1, R3CP), true);
+  assert.equal(isLate(R3T0, R3T0 - 2 * R3HR, R3CP), true);
+});
+
+test("policy: late fee = max($25, 50% of the estimate subtotal before the voucher)", () => {
+  assert.equal(lateFeeAmount(120, R3CP), 60);
+  assert.equal(lateFeeAmount(30, R3CP), 25);
+  assert.equal(lateFeeAmount(85.5, R3CP), 42.75);
+  const row = { pricing: { subtotal: 85, total: 60 }, draft: { windowStart: iso(R3T0) } };
+  const job = { status: "booked", startAt: iso(R3T0) };
+  assert.deepEqual([cancelDecision(row, job, R3T0 - 30 * R3HR, R3CP).fee, cancelDecision(row, job, R3T0 - 30 * R3HR, R3CP).late], [0, false]);
+  const late = cancelDecision(row, job, R3T0 - 3 * R3HR, R3CP);
+  assert.equal(late.late, true); assert.equal(late.fee, 42.5); assert.equal(late.hoursBefore, 3);
+  const waived = cancelDecision({ ...row, freeCancel: { reason: "reschedule_declined" } }, job, R3T0 - 3 * R3HR, R3CP);
+  assert.equal(waived.waived, true); assert.equal(waived.fee, 0);
+  assert.equal(cancelDecision(row, null, R3T0 - 3 * R3HR, R3CP).late, false, "not booked yet = always free");
+  assert.equal(appointmentStart(row, null), R3T0);
+});
+
+test("policy: customer no-show only after arrival + grace; mechanic no-show = still booked at start + grace", () => {
+  const arrived = { status: "arrived", arrivedAt: iso(R3T0), startAt: iso(R3T0) };
+  assert.equal(customerNoShowCheck(arrived, R3T0 + 14 * 60000, R3CP).reason, "too_early_for_no_show");
+  assert.equal(customerNoShowCheck(arrived, R3T0 + 15 * 60000, R3CP).ok, true);
+  assert.equal(customerNoShowCheck({ status: "en_route" }, R3T0, R3CP).reason, "not_arrived");
+  assert.equal(mechanicNoShow({ status: "booked", startAt: iso(R3T0) }, R3T0 + 14 * 60000, R3CP), false);
+  assert.equal(mechanicNoShow({ status: "booked", startAt: iso(R3T0) }, R3T0 + 15 * 60000, R3CP), true);
+  assert.equal(mechanicNoShow({ status: "en_route", startAt: iso(R3T0) }, R3T0 + 60 * 60000, R3CP), false);
+});
+
+test("policy: proposal window rules", () => {
+  const eng = DEFAULT_CONFIG.engine;
+  assert.deepEqual(proposalWindowErrors(iso(R3T0), iso(R3T0 + 2 * R3HR), R3T0 - R3HR, eng), []);
+  assert.ok(proposalWindowErrors(iso(R3T0), iso(R3T0 + 10 * 60000), R3T0 - R3HR, eng).length);
+  assert.ok(proposalWindowErrors(iso(R3T0), iso(R3T0 + 2 * R3HR), R3T0 + 1, eng).length, "past");
+  assert.ok(proposalWindowErrors("x", iso(R3T0), R3T0, eng).length);
+});
+
+test("offenders: rolling 90-day count, warn at 1 and 2, block at 3, sticky until lift", () => {
+  const pol = effectivePolicy(DEFAULT_CONFIG.offenderPolicy, "customer");
+  const day = 86400000;
+  const off = (daysAgo, kind = "late_cancel") => ({ kind, offense: true, at: iso(R3T0 - daysAgo * day) });
+  assert.equal(computeStanding([], pol, R3T0).status, "ok");
+  assert.equal(computeStanding([off(91)], pol, R3T0).offenses90d, 0, "older than 90 days does not count");
+  const one = computeStanding([off(10)], pol, R3T0);
+  assert.deepEqual([one.status, one.offenses90d], ["warned", 1]);
+  assert.equal(consequence(computeStanding([], pol, R3T0), one, pol), "warn");
+  const two = computeStanding([off(10), off(5)], pol, R3T0);
+  assert.equal(consequence(one, two, pol), "warn");
+  const three = computeStanding([off(10), off(5), off(1)], pol, R3T0);
+  assert.equal(consequence(two, three, pol), "block");
+  const withBlock = [off(10), off(5), off(1), { kind: "block", at: iso(R3T0 - day + 1) }];
+  assert.equal(computeStanding(withBlock, pol, R3T0).status, "blocked");
+  assert.equal(computeStanding(withBlock, effectivePolicy(DEFAULT_CONFIG.offenderPolicy, "mechanic"), R3T0, "mechanic").status, "paused");
+  assert.equal(computeStanding(withBlock, pol, R3T0 + 200 * day).status, "blocked", "a block does not silently expire");
+  const lifted = computeStanding([...withBlock, { kind: "lift", at: iso(R3T0) }], pol, R3T0 + 1000);
+  assert.deepEqual([lifted.status, lifted.offenses90d], ["ok", 0], "a lift clears the block and the count");
+  assert.equal(effectivePolicy({ ...DEFAULT_CONFIG.offenderPolicy, mechanic: { blockAt: 5 } }, "mechanic").blockAt, 5);
+  for (const side of ["customer", "mechanic"]) for (const w of ["warn", "block"]) {
+    const c = offenseCopy(side, w, "late_cancel", 2, pol);
+    assert.ok(c.subject && c.push.title && !/\$|street|address/i.test(JSON.stringify(c.push)));
+  }
+});
+
+test("reminders: plan = 24 h + 2 h + location window + no-show check; past items dropped; keys carry the start", () => {
+  const cfg = { reminders: DEFAULT_CONFIG.reminders, liveLocation: DEFAULT_CONFIG.liveLocation, cancellationPolicy: R3CP };
+  const plan = planFor(iso(R3T0), cfg, R3T0 - 48 * R3HR);
+  assert.deepEqual(plan.map((p) => p.kind), ["reminder", "reminder", "location", "noshow"]);
+  assert.equal(plan[0].at, iso(R3T0 - 24 * R3HR)); assert.equal(plan[1].at, iso(R3T0 - 2 * R3HR));
+  assert.equal(plan[3].at, iso(R3T0 + 15 * 60000));
+  assert.deepEqual(planFor(iso(R3T0), cfg, R3T0 - 5 * R3HR).map((p) => p.kind), ["reminder", "location", "noshow"], "booked 5 h ahead: no 24 h reminder");
+  const moved = planFor(iso(R3T0 + 24 * R3HR), cfg, R3T0 - 48 * R3HR);
+  assert.ok(moved.every((p) => !plan.some((q) => q.key === p.key)), "a reschedule never re-uses a key");
+});
+
+test("reminders: dueItems sends each key once, skips stale reminders, never skips the no-show check", () => {
+  const cfg = { reminders: DEFAULT_CONFIG.reminders, liveLocation: DEFAULT_CONFIG.liveLocation, cancellationPolicy: R3CP };
+  const plan = planFor(iso(R3T0), cfg, R3T0 - 48 * R3HR);
+  const a = dueItems(plan, [], R3T0 - 24 * R3HR + 60000);
+  assert.deepEqual(a.send.map((x) => x.offset), [1440]); assert.equal(a.nextAt, iso(R3T0 - 2 * R3HR));
+  assert.equal(dueItems(plan, [a.send[0].key], R3T0 - 24 * R3HR + 120000).send.length, 0, "already sent");
+  const late = dueItems(plan, [], R3T0 - 20 * R3HR);
+  assert.deepEqual([late.skip.map((x) => x.offset), late.send.length], [[1440], 0]);
+  const after = dueItems(plan, plan.slice(0, 3).map((x) => x.key), R3T0 + 5 * R3HR);
+  assert.deepEqual(after.send.map((x) => x.kind), ["noshow"]);
+  assert.ok(!/\$/.test(JSON.stringify(reminderCopy("customer", 1440, { service: "Oil change", vehicle: { year: 2019, make: "Honda", model: "Civic" }, when: "Tue 10:00 AM" }))));
+});
+
+test("reminders: two overlapping sweeps send the 24 h reminder exactly once (conditional claim)", async () => {
+  const startIso = iso(R3T0);
+  const db = {
+    row: { requestId: "r1", status: "booked", jobId: "j1", customerUserId: "c1", customerEmail: "c@x", draft: { serviceTypes: ["oil_change"] },
+      reminderPlan: planFor(startIso, { reminders: DEFAULT_CONFIG.reminders, liveLocation: DEFAULT_CONFIG.liveLocation, cancellationPolicy: R3CP }, R3T0 - 48 * R3HR), remindersSent: [] },
+    job: { jobId: "j1", status: "booked", startAt: startIso, mechanicUserId: "m1" },
+  };
+  class C { constructor(input) { this.input = input; } }
+  class GetCommand extends C {} class QueryCommand extends C {} class UpdateCommand extends C {}
+  const ddb = { async send(c) {
+    if (c instanceof GetCommand) return { Item: structuredClone(c.input.Key.jobId ? db.job : db.row) };
+    if (c instanceof QueryCommand) return { Items: [{ requestId: "r1" }] };
+    const i = c.input;
+    if (i.ConditionExpression?.startsWith("NOT contains(remindersSent")) {
+      const k = i.ExpressionAttributeValues[":key"];
+      if (db.row.remindersSent.includes(k)) throw Object.assign(new Error("ccf"), { name: "ConditionalCheckFailedException" });
+      db.row.remindersSent.push(k); return {};
+    }
+    return {};
+  } };
+  const sent = [];
+  const rem = makeReminders({ ddb, T: { request: "R", job: "J" }, cmd: { GetCommand, QueryCommand, UpdateCommand },
+    loadAll: async () => ({ reminders: { value: DEFAULT_CONFIG.reminders }, liveLocation: { value: DEFAULT_CONFIG.liveLocation }, cancellationPolicy: { value: R3CP } }),
+    getProfile: async () => ({ timeZone: TZ }), labelsOf: async () => ["Oil change"], formatLocalTime: () => "Tue 10:00 AM",
+    notifyCustomer: async (id, kind) => { sent.push(`c:${kind}`); return {}; }, pushMechanic: async (id, kind) => { sent.push(`m:${kind}`); return {}; },
+    email: async (kind, to) => { sent.push(`e:${to}`); return {}; }, onMechanicNoShow: async () => ({}) });
+  const at = R3T0 - 24 * R3HR + 30000;
+  await Promise.all([rem.sweep(at), rem.sweep(at)]);
+  await rem.sweep(at + 60000);
+  assert.deepEqual(sent.sort(), ["c:reminder", "e:c@x", "m:reminder"]);
+  assert.equal(db.row.remindersSent.length, 1);
+});
+
+test("live location: visible only from start - 20 min (or on the way) until arrival", () => {
+  const cfg = DEFAULT_CONFIG.liveLocation;
+  const job = { status: "booked", startAt: iso(R3T0) };
+  const early = locationWindow(job, cfg, R3T0 - 21 * 60000);
+  assert.deepEqual([early.open, early.availableAt], [false, iso(R3T0 - 20 * 60000)]);
+  assert.equal(locationWindow(job, cfg, R3T0 - 20 * 60000).open, true);
+  assert.equal(locationWindow({ ...job, status: "en_route" }, cfg, R3T0 - 3 * R3HR).open, true, "On my way opens it early");
+  for (const s of ["arrived", "in_progress", "completed", "cancelled"]) assert.equal(locationWindow({ ...job, status: s }, cfg, R3T0).open, false, s);
+  assert.equal(locationWindow(null, cfg, R3T0).open, false);
+  assert.ok(cleanPosition({ lat: 91, lng: 0 }).error);
+  assert.deepEqual(cleanPosition({ lat: 37.1234567, lng: -122.1, heading: 90.4, speed: 12.34 }).pos, { lat: 37.123457, lng: -122.1, heading: 90, speed: 12.3 });
+  assert.equal(sharingOn({ locationSharing: { enabled: true } }), true);
+  assert.equal(sharingOn({ locationConsent: true }), false, "the old home-base consent is not live-location consent");
+});
+
+test("web push: RFC 8291 test vector, round trip, VAPID ES256 JWT verifies", () => {
+  const rfc = { uaPriv: "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94", uaPub: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+    auth: "BTBZMqHH6r4Tts7J_aSIgg", asPriv: "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw", salt: "DGv6ra1nlYgDCS1FRnbzlw",
+    expect: "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN" };
+  const out = encryptPayload({ keys: { p256dh: rfc.uaPub, auth: rfc.auth } }, "When I grow up, I want to be a watermelon", { salt: unb64u(rfc.salt), asPrivate: unb64u(rfc.asPriv) });
+  assert.equal(b64u(out), rfc.expect);
+  const ua = createECDH("prime256v1"); ua.generateKeys(); const auth = randomBytes(16);
+  const msg = JSON.stringify({ title: "Your mechanic is on the way", body: "Tap to see them on the map." });
+  assert.equal(decryptPayload(encryptPayload({ keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(auth) } }, msg), ua.getPrivateKey(), auth), msg);
+  const v = { ...generateVapidKeys(), subject: "mailto:noreply@zoooom.app" };
+  const h = vapidAuth("https://fcm.googleapis.com/fcm/send/abc", v, R3T0);
+  const [hd, cl, sig] = h.match(/t=([^,]+)/)[1].split(".");
+  const pub = unb64u(v.publicKey);
+  const key = createPublicKey({ format: "jwk", key: { kty: "EC", crv: "P-256", x: b64u(pub.subarray(1, 33)), y: b64u(pub.subarray(33)) } });
+  assert.ok(cverify("sha256", Buffer.from(`${hd}.${cl}`), { key, dsaEncoding: "ieee-p1363" }, unb64u(sig)));
+  const claims = JSON.parse(unb64u(cl));
+  assert.equal(claims.aud, "https://fcm.googleapis.com"); assert.ok(claims.exp - R3T0 / 1000 <= 86400);
+  assert.ok(h.endsWith(`k=${v.publicKey}`));
+});
+
+test("web push: only browser push services; lock-screen text never has an address or a price", () => {
+  const keys = { p256dh: b64u(Buffer.concat([Buffer.from([4]), randomBytes(64)])), auth: b64u(randomBytes(16)) };
+  assert.ok(cleanSubscription({ endpoint: "https://updates.push.services.mozilla.com/wpush/v2/x", keys }).sub);
+  assert.ok(cleanSubscription({ endpoint: "https://fcm.googleapis.com/fcm/send/x", keys }).sub);
+  assert.ok(cleanSubscription({ endpoint: "https://web.push.apple.com/x", keys }).sub);
+  assert.equal(cleanSubscription({ endpoint: "https://evil.example.com/x", keys }).error, "unsupported_push_service");
+  assert.equal(cleanSubscription({ endpoint: "http://fcm.googleapis.com/x", keys }).error, "unsupported_push_service");
+  assert.equal(cleanSubscription({ endpoint: "https://fcm.googleapis.com.evil.com/x", keys }).error, "unsupported_push_service");
+  assert.ok(cleanSubscription({ endpoint: "https://fcm.googleapis.com/x", keys: { ...keys, auth: "abc" } }).error);
+  for (const k of ["request_sent", "quote_ready", "booked", "location_available", "on_the_way", "arrived", "completed", "rebooking", "no_mechanic",
+    "reschedule_proposed", "reschedule_accepted", "reschedule_declined", "change_requested", "findings", "no_show", "payment_action_required", "status_changed"]) {
+    const t = customerPushText(k, { when: "Tue 10:00 AM" });
+    assert.ok(t?.title, k);
+    assert.ok(!/\$|\d{3,} \w+ (st|ave|street|road)/i.test(`${t.title} ${t.body}`), k);
+  }
+  assert.equal(customerPushText("nope"), null);
+  for (const k of ["reschedule_requested", "reschedule_accepted", "reschedule_declined", "mechanic_no_show"]) assert.ok(mechanicText(k, { label: "Oil change" }).title);
+});
+
+test("findings: needsDiagnosis, diagnostic fee credit applied once, findings validation", () => {
+  assert.equal(needsDiagnosis({ mode: "quote", draft: { mode: "guided", serviceTypes: [] } }), true);
+  assert.equal(needsDiagnosis({ mode: "quote", draft: { mode: "expert", serviceTypes: ["electrical"] } }), false);
+  assert.equal(needsDiagnosis({ mode: "quote", draft: { mode: "expert", serviceTypes: ["diagnostics"] } }), true);
+  assert.equal(needsDiagnosis({ mode: "instant", draft: { mode: "expert", symptom: "x", serviceTypes: ["oil_change"] } }), false);
+  assert.deepEqual(cleanCredit(undefined, 99), { credit: 0 });
+  assert.ok(cleanCredit(120, 99).error); assert.ok(cleanCredit(-1, 99).error);
+  assert.deepEqual(cleanCredit(89, 114), { credit: 89 });
+  const p0 = { lines: [{ label: "Diagnosis", kind: "labor", amount: 89 }, { label: "Brake pads", kind: "parts", amount: 200 }, { label: "Carsido $25 voucher", kind: "voucher", amount: -25 }], subtotal: 289, total: 264 };
+  const p1 = withDiagnosticCredit(p0, 89);
+  assert.deepEqual([p1.subtotal, p1.total, p1.lines.at(-1).kind, p1.lines.at(-2).kind], [200, 175, "voucher", "credit"]);
+  assert.equal(withDiagnosticCredit(p1, 89), p1, "never twice");
+  const pre = "findings/m1/j1/";
+  assert.ok(cleanFindings({ notes: "Misfire cyl 1", codes: "p0301, P0300", photoKeys: [`${pre}a.jpg`] }, pre).findings.codes.includes("P0301"));
+  assert.ok(cleanFindings({ notes: "", codes: [] }, pre).errors);
+  assert.ok(cleanFindings({ notes: "x", photoKeys: ["findings/m2/j1/a.jpg"] }, pre).errors, "another job's photo");
+  assert.ok(cleanFindings({ notes: "x", codes: ["<script>"] }, pre).errors);
+});
+
+test("round 3 config keys validate (defaults ok, bad values refused)", () => {
+  for (const k of ["cancellationPolicy", "offenderPolicy", "reminders", "liveLocation"]) assert.deepEqual(validateConfig(k, DEFAULT_CONFIG[k]), [], k);
+  assert.ok(validateConfig("cancellationPolicy", { ...R3CP, lateFeePct: 150 }).length);
+  assert.ok(validateConfig("offenderPolicy", { windowDays: 90, warnAt: [3], blockAt: 3 }).length);
+  assert.ok(validateConfig("offenderPolicy", { ...DEFAULT_CONFIG.offenderPolicy, bogus: 1 }).length);
+  assert.ok(validateConfig("reminders", { offsetsMinutes: [120, 120], email: true, push: true }).length);
+  assert.ok(validateConfig("liveLocation", { visibleMinutesBefore: 500, positionTtlMinutes: 120 }).length);
+});

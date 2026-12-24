@@ -32,6 +32,11 @@
  *   onRequestEnded(row, status, now)   no_match / cancelled (voucher release)
  *   onServiceJobCompleted(job, now)    completion side effects; re-run on a repeated
  *                                      completion, so they must be idempotent
+ *   (Round 3, backend B)
+ *   bookGate(profile, row)      -> null | reason: a mechanic who may not take jobs (paused for offenses,
+ *                                  location sharing off) is skipped like one who is not on time
+ *   customerPush(customerUserId, kind, payload)   web push for customer notify() targets (sent in flush)
+ *   onMechanicCancel(job, hoursBefore, reason, now)   the offender ledger (replaces profile.strikes)
  * A service row (kind "service") keeps the exact address OUT of `request` (which offers
  * show) in `privateAddress`; only the booked job, seen by its own mechanic, gets it.
  */
@@ -51,17 +56,20 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
   function notify(kind, to, payload, now) {
     console.log(JSON.stringify({ notify: kind, to, ...payload, at: iso(now) }));
     if (to.mechanicUserId && push) outbox.push({ mechanicUserId: to.mechanicUserId, kind, payload });
+    if (to.customerUserId && hooks.customerPush) outbox.push({ customerUserId: to.customerUserId, kind, payload });
     return event(`notify:${kind}`, now, { to });
   }
 
   /** Send queued pushes. Called by the handler once the action has been saved. */
   async function flush() {
     if (!outbox.length) return [];
-    const items = outbox.splice(0);
+    const all = outbox.splice(0);
+    const items = all.filter((it) => it.mechanicUserId);
+    const toCustomers = all.filter((it) => it.customerUserId).map((it) => hooks.customerPush(it.customerUserId, it.kind, it.payload));
     const { services } = await loadAll(["services"]);
-    return Promise.allSettled(items.map((it) => push(it.mechanicUserId, it.kind, {
+    return Promise.allSettled([...toCustomers, ...items.map((it) => push(it.mechanicUserId, it.kind, {
       ...it.payload, label: services.value[it.payload.serviceType]?.label || "Service",
-    })));
+    }))]);
   }
 
   async function getRequest(requestId) {
@@ -105,6 +113,8 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
   async function bookFor(row, mechanicUserId, now, expect, opts = {}) {
     const profile = await getProfile(mechanicUserId); // read bookingSeq BEFORE the calendar
     if (!profile) return { ok: false, reason: "no_profile" };
+    const gate = hooks.bookGate ? hooks.bookGate(profile, row) : null;
+    if (gate) return { ok: false, reason: gate };
     const seen = profile.bookingSeq ?? 0;
     const check = await matchFor(row.request, now, profile);
     const m = check.matches?.[0];
@@ -415,13 +425,19 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
           ":from": job.status, ":me": mechanicUserId, ":tl": [event("cancelled", now, { by: "mechanic", reason: reason || null })] },
       } },
       { Update: {
-        // Strike log only. Thresholds and penalties come from the cancellation policy (TBD).
+        // The strike log moved to the offender ledger (offenders.mjs, hooks.onMechanicCancel): inside the
+        // cancellationPolicy window it is an offense. Without the hook (no ledger) the old list is kept.
         TableName: T.profile, Key: { mechanicUserId },
-        UpdateExpression: "SET strikes = list_append(if_not_exists(strikes, :e), :s), bookingSeq = if_not_exists(bookingSeq, :z) + :one",
-        ExpressionAttributeValues: { ":e": [], ":z": 0, ":one": 1,
+        UpdateExpression: hooks.onMechanicCancel ? "SET bookingSeq = if_not_exists(bookingSeq, :z) + :one"
+          : "SET strikes = list_append(if_not_exists(strikes, :e), :s), bookingSeq = if_not_exists(bookingSeq, :z) + :one",
+        ExpressionAttributeValues: hooks.onMechanicCancel ? { ":z": 0, ":one": 1 } : { ":e": [], ":z": 0, ":one": 1,
           ":s": [{ jobId, at: iso(now), kind: "mechanic_cancel", hoursBefore: Math.round(hoursBefore * 10) / 10, reason: reason || null }] },
       } },
     ] }));
+    let standing = null;
+    if (hooks.onMechanicCancel) {
+      standing = await hooks.onMechanicCancel(job, Math.round(hoursBefore * 10) / 10, reason, now).catch((e) => { console.warn("onMechanicCancel", e.message); return null; });
+    }
     const row = await getRequest(job.requestId);
     let next = null;
     if (row && row.status === "booked" && row.jobId === jobId) {
@@ -431,7 +447,8 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
       next = await dispatch({ ...row, tried, status: "booked" }, now,
         { cond: "#s = :b AND jobId = :j", values: { ":b": "booked", ":j": jobId } });
     }
-    return { http: 200, jobId, status: "cancelled", strikeRecorded: true, customerRedispatch: next?.status ?? null };
+    return { http: 200, jobId, status: "cancelled", strikeRecorded: true, customerRedispatch: next?.status ?? null,
+      ...(standing ? { standing: { status: standing.status, offenses90d: standing.offenses90d } } : {}) };
   }
 
   return { book, choose, customerCancel, accept, decline, sweep, myOffersAndJobs, setJobStatus, mechanicCancel, getRequest, getJob, bookFor, dispatch, flush, notify, REQUEST_FINAL };

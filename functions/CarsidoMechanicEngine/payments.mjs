@@ -94,7 +94,7 @@ export function keyAllowed(key, mode, env) {
 export const toCents = (usd) => Math.round(Number(usd || 0) * 100);
 export const toUsd = (c) => Math.round(c) / 100;
 const ms = (s) => Date.parse(s);
-const SERVICE_KINDS = new Set(["labor", "parts", "trip", "fee"]);
+const SERVICE_KINDS = new Set(["labor", "parts", "trip", "fee", "credit"]); // credit = B's diagnostic fee credit (negative)
 
 /** Service lines only (the voucher, tax and fee lines are rebuilt here). */
 export function serviceLinesOf(lines) {
@@ -121,9 +121,14 @@ export function bookingFeePlan(feesValue, now, absorbedThisMonthUsd = 0) {
 
 /** Stripe Tax line_items for the bill (cents). Booking fee only when the customer pays it. */
 export function taxLineItems(serviceLines, feesValue, now, absorbedThisMonthUsd, codes) {
-  const items = serviceLinesOf(serviceLines).filter((l) => toCents(l.amount) > 0).map((l, i) => ({
-    amount: toCents(l.amount), reference: `${l.kind}-${i}`, tax_code: codes[l.kind] || codes.labor,
+  const svc = serviceLinesOf(serviceLines);
+  const items = svc.filter((l) => toCents(l.amount) > 0).map((l, i) => ({
+    amount: toCents(l.amount), reference: `${l.kind}-${i}`, tax_code: codes[l.kind] || codes.labor, kind: l.kind,
   }));
+  // Negative lines (diagnostic fee credit) reduce labor first, then trip/fee, then parts: tax on what is actually paid.
+  let credit = svc.filter((l) => toCents(l.amount) < 0).reduce((s, l) => s - toCents(l.amount), 0);
+  for (const k of ["labor", "trip", "fee", "parts"]) for (const it of items) if (credit > 0 && it.kind === k) { const d = Math.min(it.amount, credit); it.amount -= d; credit -= d; }
+  for (let i = items.length - 1; i >= 0; i--) { delete items[i].kind; if (items[i].amount <= 0) items.splice(i, 1); }
   const bp = bookingFeePlan(feesValue, now, absorbedThisMonthUsd);
   if (bp.B > 0 && !bp.covered) items.push({ amount: bp.B, reference: "booking_fee", tax_code: codes.booking_fee });
   return items;

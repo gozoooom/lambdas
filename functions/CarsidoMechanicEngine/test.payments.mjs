@@ -73,6 +73,15 @@ test("tax: own line, on the full price before the voucher; booking fee taxed onl
   assert.equal(kinds(pending).tax.amount, 0); assert.ok(kinds(pending).tax.note); assert.equal(pending.estimate, true);
 });
 
+test("diagnostic fee credit (B's negative 'credit' line) lowers the price and the taxed labor", () => {
+  const codes = { labor: "txcd_L", parts: "txcd_P", trip: "txcd_L", fee: "txcd_L", booking_fee: "txcd_B" };
+  const lines = [{ label: "Repair labor", kind: "labor", amount: 120 }, { label: "Coil", kind: "parts", amount: 60 }, { label: "Diagnostic fee credit", kind: "credit", amount: -89 }];
+  const b = computeBill({ serviceLines: lines, taxCents: 0, fees: FEES, now: BEFORE });
+  assert.equal(b.subtotal, 91);
+  const items = taxLineItems(lines, FEES, BEFORE, 0, codes);
+  assert.deepEqual(items.filter((x) => x.tax_code !== "txcd_B").map((x) => [x.tax_code, x.amount]), [["txcd_L", 3100], ["txcd_P", 6000]]);
+});
+
 test("absorb caps: per-job cap and the monthly budget decide line by line", () => {
   const big = { ...FEES, absorb: { ...FEES.absorb, perJobCapUsd: 4 } };
   const b = computeBill({ serviceLines: [{ label: "Brakes", kind: "labor", amount: 300 }], fees: big, now: IN });
@@ -239,7 +248,7 @@ test("store: completion charges ONCE per request (direct charge, fee + transfer)
   assert.equal(opts.idempotencyKey, "carsido-pi-dev-service-srq_1");
   assert.equal(body.off_session, true); assert.equal(body.payment_method, "pm_cloned");
   // Pro (perJob 0), before the window: collects 3.00 booking, covers the $25 voucher -> fee 0, transfer 22.00
-  assert.equal(body.amount, 6513); assert.equal(body.application_fee_amount, undefined);
+  assert.equal(body.amount, 6513); assert.equal(body.application_fee_amount, 0); // always explicit (platform pricing scheme otherwise applies)
   const tr = stripe.calls.filter((c) => c[1] === "/v1/transfers");
   assert.equal(tr.length, 1); assert.equal(tr[0][2].amount, 2200); assert.equal(tr[0][2].destination, "acct_m1");
   assert.equal(stripe.calls.filter((c) => c[1] === "/v1/tax/transactions/create_from_calculation").length, 1);

@@ -394,14 +394,16 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     if (!cards.defaultId) return { status: "failed", failure: { code: "no_card", message: "No saved card" } };
     const cloned = await clonePm(c, acctId, cust.stripeCustomerId, cards.defaultId, requestId, kind);
     const params = { amount: amountCents, currency: "usd", payment_method: cloned.id, confirm: true, off_session: true, payment_method_types: ["card"],
-      description, metadata: { carsidoRequestId: requestId, kind, env, ...metadata }, ...(applicationFeeCents > 0 ? { application_fee_amount: applicationFeeCents } : {}) };
+      description, metadata: { carsidoRequestId: requestId, kind, env, ...metadata }, application_fee_amount: Math.max(0, Math.round(applicationFeeCents || 0)) };
+    // ALWAYS explicit, even 0: the platform has a Connect pricing scheme (the car-deal $100 fee) that Stripe applies
+    // to direct charges sent WITHOUT application_fee_amount (verified in test: omitted -> min($100, amount)).
     let pi;
     try {
       pi = await stripe(c).post("/v1/payment_intents", params, { account: acctId, idempotencyKey: `carsido-pi-${env}-${kind}-${requestId}${attempt > 1 ? `-a${attempt}` : ""}` });
     } catch (e) {
       if (e.name !== "StripeError" || !e.paymentIntent) throw e;
       pi = e.paymentIntent;
-      if (e.code === "authentication_required") {
+      if (e.code === "authentication_required" || e.declineCode === "authentication_required") {
         const a = await actionLink(c, acctId, pi.id, cloned.id, requestId);
         return { status: "requires_action", pi: a.pi || pi, actionUrl: a.url, card: cards.defaultCard, clonedPm: cloned.id };
       }
@@ -585,7 +587,7 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     const x = await confirmOffSession(c, claim.connectedAccountId, claim.paymentIntentId, cloned.id);
     let r;
     if (x.pi) r = { status: piStatus(x.pi), pi: x.pi, card: cards.defaultCard, clonedPm: cloned.id };
-    else if (x.error?.code === "authentication_required") {
+    else if (x.error?.code === "authentication_required" || x.error?.declineCode === "authentication_required") {
       const a = await actionLink(c, claim.connectedAccountId, claim.paymentIntentId, cloned.id, requestId);
       r = { status: "requires_action", pi: a.pi || x.error.paymentIntent, actionUrl: a.url, card: cards.defaultCard, clonedPm: cloned.id };
     } else r = { status: "failed", pi: x.error?.paymentIntent, card: cards.defaultCard, failure: { code: x.error?.declineCode || x.error?.code || "card_error", message: x.error?.message } };
@@ -708,7 +710,7 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     if (cents > left) return { error: "state_changed", reason: "more_than_refundable", maxRefund: toUsd(left) };
     const s = stripe(c);
     const n = (claim.refunds || []).length + 1;
-    const refund = await s.post("/v1/refunds", { payment_intent: claim.paymentIntentId, amount: cents, refund_application_fee: true, reason: "requested_by_customer",
+    const refund = await s.post("/v1/refunds", { payment_intent: claim.paymentIntentId, amount: cents, ...(Number(claim.applicationFeeCents || 0) > 0 ? { refund_application_fee: true } : {}), reason: "requested_by_customer",
       metadata: { carsidoRequestId: requestId, by, env, kind } }, { account: claim.connectedAccountId, idempotencyKey: `carsido-refund-${env}-${kind}-${requestId}-${n}-${cents}` });
     const out = { refundId: refund.id, amount: toUsd(cents), status: refund.status };
     // Carsido's top-up (voucher / covered fees) comes back in the same proportion.

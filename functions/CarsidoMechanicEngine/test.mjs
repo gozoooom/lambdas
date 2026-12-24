@@ -1616,3 +1616,23 @@ test("round 3 config keys validate (defaults ok, bad values refused)", () => {
   assert.ok(validateConfig("reminders", { offsetsMinutes: [120, 120], email: true, push: true }).length);
   assert.ok(validateConfig("liveLocation", { visibleMinutesBefore: 500, positionTtlMinutes: 120 }).length);
 });
+
+test("offenders: a lift clears events stamped later than the wall clock (lift is ordered after the newest event)", async () => {
+  const { makeOffenders: mk } = await import("./offenders.mjs");
+  const rows = [];
+  class PutCommand { constructor(i) { this.input = i; } }
+  class QueryCommand { constructor(i) { this.input = i; } }
+  class UpdateCommand { constructor(i) { this.input = i; } }
+  const ddb = { send: async (c) => {
+    if (c instanceof PutCommand) { const i = c.input.Item; const k = rows.findIndex((r) => r.subject === i.subject && r.entry === i.entry); if (k >= 0) rows[k] = i; else rows.push(i); return {}; }
+    if (c instanceof QueryCommand) { const v = c.input.ExpressionAttributeValues; return { Items: rows.filter((r) => r.subject === v[":s"] && r.entry.startsWith(v[":e"])) }; }
+    return {};
+  } };
+  const o = mk({ ddb, T: { offense: "o", profile: "p" }, cmd: { PutCommand, QueryCommand, UpdateCommand },
+    loadAll: async () => ({ offenderPolicy: { value: { windowDays: 90, warnAt: [1, 2], blockAt: 3, customer: {}, mechanic: {} } } }) });
+  const now = Date.parse("2026-12-24T20:00:00Z"), future = now + 10 * 3600000;
+  for (const [k, at] of [["no_show", future], ["block", future]]) rows.push({ subject: "mechanic#m1", entry: `evt#${new Date(at).toISOString()}#${k}`, at: new Date(at).toISOString(), kind: k, offense: k !== "block" });
+  const r = await o.lift("mechanic", "m1", "reviewed", "staff:x", now);
+  assert.equal(r.standing.status, "ok");
+  assert.equal(r.standing.offenses90d, 0);
+});

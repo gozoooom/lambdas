@@ -167,6 +167,10 @@ export function makeOffenders(deps) {
     if (!id) return { error: "subjectId required" };
     if (!note || note.length < 3) return { error: "note required" };
     if (!by) return { error: "by required" };
+    // A lift clears everything already on the ledger, so stamp it after the newest event
+    // (an event can be later than the wall clock: an injected test clock, or clock skew between writers).
+    const newest = Math.max(-Infinity, ...(await events(side, id)).map((e) => Date.parse(e.at)).filter(Number.isFinite));
+    if (newest >= now) now = newest + 1;
     const before = await standing(side, id, now);
     await append(side, id, { kind: "lift", offense: false, by, note: note.slice(0, 500), previousStatus: before.status, previousCount: before.offenses90d }, now);
     if (side === "mechanic") {

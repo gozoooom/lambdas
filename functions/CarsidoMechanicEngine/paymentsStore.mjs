@@ -510,7 +510,10 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     const already = kind === "service" ? row.payment?.status === "charged" || row.payment?.status?.includes?.("refunded") : row.payment?.lateFee?.status === "charged";
     if (already) return { status: "charged", idempotent: true, amount, paymentIntentId: pi.id };
     const c = await cfg();
-    const chargeCard = card || (claim?.card) || row.payment?.card || null;
+    let chargeCard = card || (claim?.card) || row.payment?.card || null;
+    if (!chargeCard && typeof pi.payment_method === "string" && acctId) { // webhook can win the race against the inline path
+      chargeCard = cardOf(await stripe(c).get(`/v1/payment_methods/${pi.payment_method}`, {}, { account: acctId }).catch(() => null));
+    }
     let transfer = null, taxTransactionId = null;
     if (kind === "service") {
       const bill = row.bills?.completion || row.bill;
@@ -718,7 +721,8 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     }
     const total = refunded + cents;
     await ddb.send(new UpdateCommand({ TableName: T.payment, Key: { pk: `req#${requestId}`, sk }, UpdateExpression: "SET refundedCents = :t, refunds = list_append(if_not_exists(refunds, :e), :r), updatedAt = :n",
-      ConditionExpression: "attribute_not_exists(refundedCents) OR refundedCents = :was",
+      // charge.refunded (webhook) may already have recorded this refund's total.
+      ConditionExpression: "attribute_not_exists(refundedCents) OR refundedCents IN (:was, :t)",
       ExpressionAttributeValues: { ":t": total, ":e": [], ":r": [{ id: refund.id, cents, by, note: str(note, 500), at: iso(now) }], ":n": iso(now), ":was": refunded } }));
     if (kind === "service") {
       await setPayment(requestId, (cur) => ({ ...cur, status: total >= claim.amountCents ? "refunded" : "partially_refunded", refundedAmount: toUsd(total) }));

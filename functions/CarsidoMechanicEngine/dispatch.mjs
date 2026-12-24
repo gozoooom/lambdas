@@ -31,7 +31,7 @@ import { ratingView } from "./ratings.mjs";
 
 const iso = (t) => new Date(t).toISOString();
 
-export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, ratings }) {
+export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, ratings, onJobCompleted }) {
   const event = (kind, now, extra = {}) => ({ kind, at: iso(now), ...extra });
   const outbox = [];
 
@@ -350,6 +350,8 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
     }));
     if (ratings && to === "arrived") await ratings.onArrived(job, now);
     if (ratings && to === "completed") await ratings.onCompleted(job, now);
+    // First paid job = activation in no-license states; also feeds the level.
+    if (onJobCompleted && to === "completed") await onJobCompleted(mechanicUserId, now);
     if (to === "en_route") notify("mechanic_on_the_way", { customerUserId: job.customerUserId }, { jobId }, now);
     if (to === "arrived") notify("mechanic_arrived", { customerUserId: job.customerUserId }, { jobId }, now);
     if (to === "completed") notify("job_completed_rate", { customerUserId: job.customerUserId, mechanicUserId }, { jobId }, now);

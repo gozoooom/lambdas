@@ -11,6 +11,14 @@
  *        | register-device | unregister-device
  *        | add-calendar | remove-calendar | sync-calendars | calendar-feed-link {rotate?}
  *        | connect-google {code, codeVerifier, clientId, redirectUri}
+ *        ONBOARDING (Dec 23 2026; rules in onboarding.mjs, I/O in onboardingStore.mjs):
+ *        | set-service-area {state, countyFips}   first step; creates the profile, reserves a $20 spot
+ *        | credential-upload-url {contentType}    10-min presigned PUT to the private bucket
+ *        | add-credential {type, number?, expiresAt?, aseAreas?, school?, fileKeys?, signedName?, agree?}
+ *        | remove-credential {credentialId} | skip-credentials | onboarding (the full view)
+ *        | background-consent {signedName, disclosureVersion, agree}   FCRA authorization
+ *        | local-pricing {countyFips? | state?}   local average + default prices (MECHANIC ONLY)
+ *        | set-hourly-rate {hourlyRate|null}      own rate; answer says % above/below local
  *   GET  /MechanicCalendar?m=&t=             PUBLIC, token-checked. The mechanic's Carsido jobs as an
  *                                            iCal feed their own calendar app subscribes to.
  *   GET  /MechanicJobs?masterMechanicId=&from=&to=   COGNITO. My open offers + my jobs.
@@ -29,6 +37,12 @@
  *   {action:"config-put", key, value, changedBy, note, expectVersion}   new validated version
  *   {action:"config-seed"}                             write defaults.mjs for keys that do not exist yet
  *   {action:"staff-set-capability", mechanicUserId, capability, status, by, note}
+ *   {action:"staff-credential-queue"} | {action:"staff-credential-file-url", fileKey}   5-min presigned GET
+ *   {action:"staff-review-credential", mechanicUserId, credentialId, decision, by, note?, expiresAt?, aseAreas?, lookupChecked?}
+ *   {action:"staff-set-background", mechanicUserId, status: pending|clear|consider|failed, by, vendorRef?}
+ *   {action:"staff-flag-complaint", mechanicUserId, kind: safety|fraud|quality|conduct, by, note?, jobId?}
+ *   {action:"staff-clear-complaint", mechanicUserId, complaintId, by}
+ *   {action:"onboarding-view", mechanicUserId} | {action:"sweep-onboarding"}   EventBridge, daily
  *
  * WHO IS A MECHANIC. A mobile mechanic is a PERSON who drives to the customer, so the
  * profile is keyed on the Cognito sub (mechanicUserId), with masterMechanicId (the
@@ -60,6 +74,8 @@ import { makePush } from "./push.mjs";
 import { makeRatings } from "./ratingsStore.mjs";
 import { deriveStats, ratingView } from "./ratings.mjs";
 import { validateBookingRequest } from "./jobs.mjs";
+import { makeOnboarding } from "./onboardingStore.mjs";
+import { county as countyRow, countiesInState, defaultRate, servicePrice, compareToLocal, countyData } from "./pricing.mjs";
 
 const REGION = process.env.AWS_REGION || "us-west-2";
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: REGION }), {
@@ -170,11 +186,14 @@ function profileView(p) {
   if (!p) return null;
   const { mechanicUserId, masterMechanicId, bookingMode, takingJobs, timeZone, weeklyHours, dailyJobLimit,
     gapMinutes, homeBase, serviceRadiusMiles, vehicleTypes, tools, typicalMinutes, locationConsent,
-    capabilities, plan, standing, joinedAt, updatedAt } = p;
+    capabilities, plan, standing, joinedAt, updatedAt, serviceState, serviceCountyFips, serviceCountyName,
+    eligibleClasses, level, badges, hourlyRate } = p;
   return { mechanicUserId, masterMechanicId, bookingMode, takingJobs: !!takingJobs, timeZone, weeklyHours,
     dailyJobLimit, gapMinutes, homeBase, serviceRadiusMiles, vehicleTypes, tools, typicalMinutes,
     locationConsent: !!locationConsent, capabilities: capabilities || {}, plan, standing: standing || "active",
-    joinedAt, updatedAt };
+    joinedAt, updatedAt, serviceState: serviceState || null, serviceCountyFips: serviceCountyFips || null,
+    serviceCountyName: serviceCountyName || null, eligibleClasses: eligibleClasses || [], level: level || "new",
+    badges: badges || [], hourlyRate: hourlyRate ?? null };
 }
 
 // ── settings validation ─────────────────────────────────────────────────────
@@ -276,8 +295,31 @@ async function publicPlans(T, now) {
     services: Object.fromEntries(Object.entries(services.value).map(([k, s]) =>
       [k, { label: s.label, capability: s.capability, requiresVerified: !!s.requiresVerified }])),
     ratingTags: ratings.value.tags,
+    // The $20 activation bonus + spots left, for the website counter. null once it is over.
+    activationOffer: await onboardingFor(T).publicOffer(now),
     config: { plans: plans.version, customerFees: customerFees.version, services: services.version, ratings: ratings.version },
   }, { "Cache-Control": "public, max-age=60" });
+}
+
+// ── local-average pricing (mechanic only: the % vs local is never shown to customers) ──
+async function localPricing(T, { fips, state, myRate }) {
+  const { localPricing: lp, services } = await loadAll(ddb, T.config, ["localPricing", "services"]);
+  if (!fips && state) {
+    return { state, dataYear: lp.value.dataYear,
+      counties: countiesInState(state).map((c) => ({ ...c, hourlyRate: defaultRate(countyRow(c.fips), lp.value).hourlyRate })) };
+  }
+  const c = fips ? countyRow(fips) : null;
+  if (!c) return { http: 400, error: "countyFips or state required" };
+  const rate = defaultRate(c, lp.value);
+  const useRate = myRate || rate.hourlyRate;
+  return {
+    county: { fips, name: c.name, state: c.state, areaType: c.areaType },
+    localAverage: rate, dataYear: lp.value.dataYear, source: countyData().source,
+    myRate: myRate || null, compareToLocal: myRate ? compareToLocal(myRate, rate.hourlyRate) : null,
+    tripFee: lp.value.tripFee, minimumBillableHours: lp.value.minimumBillableHours,
+    services: Object.fromEntries(Object.entries(services.value).map(([k, s]) => [k, { label: s.label, ...servicePrice(k, s, useRate, lp.value) }])),
+    config: { localPricing: lp.version, services: services.version },
+  };
 }
 
 // ── HTTP: /MechanicSettings (Cognito) ───────────────────────────────────────
@@ -301,6 +343,7 @@ async function settings(event, context, T, now) {
       capabilityCatalog: [...new Set(Object.values(services.value).map((s) => s.capability))].sort(),
       calendars: p ? (await calendarsFor(T).list(caller.userId)).map(calendarView) : [],
       calendarFeed: p?.calendarFeedToken ? feedLinks(event, caller.userId, p.calendarFeedToken) : null,
+      onboarding: p ? await onboardingFor(T).view(caller.userId, now) : null,
     });
   }
 
@@ -320,6 +363,7 @@ async function settings(event, context, T, now) {
     const p0 = await getProfile(T, caller.userId);
     if (on) {
       const missing = [];
+      if (!p0?.serviceState) missing.push("serviceState");
       if (!p0?.homeBase) missing.push("homeBase");
       if (!p0?.timeZone) missing.push("timeZone");
       if (!p0?.weeklyHours || !Object.keys(p0.weeklyHours).length) missing.push("weeklyHours");
@@ -396,6 +440,52 @@ async function settings(event, context, T, now) {
     return reply(200, { profile: profileView(p), plan: await planFor(T, p, now) });
   }
 
+  // ── onboarding: service area, credentials, background check, local rate ──
+  if (["set-service-area", "credential-upload-url", "add-credential", "remove-credential", "skip-credentials",
+    "background-consent", "onboarding", "local-pricing", "set-hourly-rate"].includes(action)) {
+    const ob = onboardingFor(T);
+    if (action === "set-service-area") {
+      // Creates the profile on first call: this is the first onboarding step.
+      const p0 = (await getProfile(T, caller.userId)) || await upsertProfile(T, caller, masterMechanicId, {}, now);
+      const claims = event.requestContext?.authorizer?.claims || {};
+      const name = str(claims.name, 80) || [str(claims.given_name, 40), str(claims.family_name, 40)].filter(Boolean).join(" ") || caller.shopName || null;
+      const fips = str(body.countyFips, 5);
+      const c = fips ? countyRow(fips) : null;
+      if (fips && !c) return reply(400, { error: "unknown_county" });
+      const r = await ob.setServiceArea(p0, { state: str(body.state, 2)?.toUpperCase(), countyFips: fips, countyName: c?.name }, { name, email: caller.email }, now);
+      if (r.http !== 200) return reply(r.http, r);
+      return reply(200, { onboarding: await ob.view(caller.userId, now) });
+    }
+    const p0 = await getProfile(T, caller.userId);
+    if (!p0 && action !== "local-pricing") return reply(409, { error: "finish_setup_first", missing: ["serviceState"] });
+    let r;
+    if (action === "onboarding") return reply(200, { onboarding: await ob.view(caller.userId, now) });
+    if (action === "credential-upload-url") r = await ob.uploadUrl(caller.userId, str(body.contentType, 40));
+    else if (action === "add-credential") {
+      r = await ob.addCredential(p0, body, now);
+      if (r.http === 201) r.onboarding = await ob.view(caller.userId, now);
+    } else if (action === "remove-credential") {
+      r = await ob.removeCredential(caller.userId, str(body.credentialId, 80));
+      if (r.http === 200) r.onboarding = await ob.view(caller.userId, now);
+    } else if (action === "skip-credentials") {
+      r = await ob.skipCredentials(caller.userId, now);
+      r.onboarding = await ob.view(caller.userId, now);
+    } else if (action === "background-consent") {
+      r = await ob.backgroundConsent(p0, body, now);
+    } else if (action === "local-pricing") {
+      // {state} alone = that state's county list; {countyFips} or nothing = one county (default: mine).
+      const st = str(body.state, 2)?.toUpperCase();
+      r = await localPricing(T, { fips: str(body.countyFips, 5) || (st ? undefined : p0?.serviceCountyFips), state: st, myRate: p0?.hourlyRate });
+    } else if (action === "set-hourly-rate") {
+      const rate = body.hourlyRate;
+      if (rate !== null && !(typeof rate === "number" && rate >= 20 && rate <= 400)) return reply(400, { error: "hourlyRate: 20-400, or null to use the local average" });
+      await upsertProfile(T, caller, masterMechanicId, { hourlyRate: rate === null ? null : Math.round(rate) }, now);
+      r = await localPricing(T, { fips: p0.serviceCountyFips, myRate: rate });
+    }
+    const { http = 200, ...rest } = r;
+    return reply(http, rest);
+  }
+
   if (["add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link", "connect-google"].includes(action)) {
     const p0 = await getProfile(T, caller.userId);
     if (!p0) return reply(409, { error: "finish_setup_first" });
@@ -411,7 +501,9 @@ async function settings(event, context, T, now) {
     return reply(http, rest);
   }
 
-  return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan", "register-device", "unregister-device", "add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link", "connect-google"] });
+  return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan", "register-device", "unregister-device", "add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link", "connect-google",
+    "set-service-area", "credential-upload-url", "add-credential", "remove-credential", "skip-credentials", "background-consent",
+    "onboarding", "local-pricing", "set-hourly-rate"] });
 }
 
 // ── HTTP: /MechanicCalendar (public, token-checked) ─────────────────────────
@@ -487,8 +579,14 @@ async function staffSetCapability(T, b, now) {
   return { ok: true, capabilities: caps };
 }
 
+function onboardingFor(T) {
+  return makeOnboarding({ ddb, T, loadAll: (keys) => loadAll(ddb, T.config, keys), getProfile: (id) => getProfile(T, id),
+    cmd: { GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand, DeleteCommand } });
+}
+
 function ratingsFor(T) {
-  return makeRatings({ ddb, T, loadRatingsConfig: () => loadConfig(ddb, T.config, "ratings") });
+  return makeRatings({ ddb, T, loadRatingsConfig: () => loadConfig(ddb, T.config, "ratings"),
+    onMechanicRated: (id, stars, now) => onboardingFor(T).onMechanicRated(id, stars, now) });
 }
 
 function dispatcherFor(T) {
@@ -499,6 +597,7 @@ function dispatcherFor(T) {
     getProfile: (id) => getProfile(T, id),
     push: makePush({ ddb, T, GetCommand, UpdateCommand }),
     ratings: ratingsFor(T),
+    onJobCompleted: (id, now) => onboardingFor(T).refresh(id, now),
   });
 }
 
@@ -602,6 +701,23 @@ async function direct(event, T, now, context) {
     }
     case "staff-set-capability":
       return staffSetCapability(T, event, now);
+    // Onboarding staff tools (IAM only): review queue, file viewing, decisions.
+    case "staff-credential-queue":
+      return onboardingFor(T).staffQueue();
+    case "staff-credential-file-url":
+      return onboardingFor(T).staffFileUrl(event);
+    case "staff-review-credential":
+      return onboardingFor(T).staffReview(event, now);
+    case "staff-set-background":
+      return onboardingFor(T).staffSetBackground(event, now);
+    case "staff-flag-complaint":
+      return onboardingFor(T).staffComplaint(event, now);
+    case "staff-clear-complaint":
+      return onboardingFor(T).staffComplaint(event, now, { clear: true });
+    case "onboarding-view":
+      return onboardingFor(T).view(str(event.mechanicUserId, 80), now);
+    case "sweep-onboarding":
+      return onboardingFor(T).sweep(now);
     default:
       return { error: "unknown_action" };
   }

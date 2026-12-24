@@ -2,6 +2,7 @@
 // ── validation: a typo in a price must be refused, not published ─────────────
 const RANK_KEYS = ["preferred", "earliestArrival", "extraDrive", "serviceHistory", "serviceSkill",
   "rating", "onTimeRate", "replyRate", "fairShare", "proTieBreaker"];
+const CLASSES = ["tow", "detailing", "roadside_basic", "roadside_tire", "roadside_battery", "repair", "ac"];
 const money = (v) => v === null || (typeof v === "number" && v >= 0 && v < 100000);
 const count = (v) => v === null || (Number.isInteger(v) && v >= 0 && v < 100000);
 const pos = (v) => typeof v === "number" && v > 0 && v < 100000;
@@ -56,6 +57,8 @@ export function validateConfig(key, v) {
       need(typeof s.capability === "string" && s.capability, `services.${k}.capability required`);
       need(typeof s.requiresVerified === "boolean", `services.${k}.requiresVerified true/false`);
       need(pos(s.typicalMinutes), `services.${k}.typicalMinutes > 0`);
+      if (s.serviceClass !== undefined) need(CLASSES.includes(s.serviceClass), `services.${k}.serviceClass: ${CLASSES.join("|")}`);
+      if (s.standardHours !== undefined) need(pos(s.standardHours) && s.standardHours <= 12, `services.${k}.standardHours 0-12`);
     }
   } else if (key === "ratings") {
     need(Number.isInteger(v.revealAfterDays) && v.revealAfterDays >= 1 && v.revealAfterDays <= 60, "revealAfterDays 1-60");
@@ -67,6 +70,65 @@ export function validateConfig(key, v) {
         need(Array.isArray(l) && l.length <= 12 && l.every((t) => typeof t === "string" && t.length <= 40), `tags.${side}.${pol}: up to 12 short strings`);
       }
     }
+  } else if (key === "stateRules") {
+    const classRule = (where, r) => {
+      if (r === null || r === undefined) return;
+      need(typeof r === "object" && !Array.isArray(r), `${where}: null, {} or {allOf, anyOf, plusClass}`);
+      for (const f of ["allOf", "anyOf"]) if (r[f] !== undefined) need(Array.isArray(r[f]) && r[f].every((t) => typeof t === "string" && t), `${where}.${f}: credential types`);
+      if (r.plusClass !== undefined) need(CLASSES.includes(r.plusClass), `${where}.plusClass: a service class`);
+      const unknown = Object.keys(r).filter((f) => !["allOf", "anyOf", "plusClass"].includes(f));
+      need(!unknown.length, `${where}: unknown field(s) ${unknown.join(", ")}`);
+    };
+    const classes = (where, c) => { for (const [k, r] of Object.entries(c || {})) { need(CLASSES.includes(k), `${where}: unknown class "${k}"`); classRule(`${where}.${k}`, r); } };
+    need(v.defaultRule && typeof v.defaultRule === "object", "defaultRule required");
+    classes("defaultRule.classes", v.defaultRule?.classes);
+    classes("allStates", v.allStates);
+    need(Array.isArray(v.backgroundCheckRequiredFor) && v.backgroundCheckRequiredFor.every((c) => CLASSES.includes(c)), "backgroundCheckRequiredFor: service classes");
+    for (const [st, r] of Object.entries(v.states || {})) {
+      need(/^[A-Z]{2}$/.test(st), `states.${st}: two-letter code`);
+      need(["A", "B", "C", "D"].includes(r.group), `states.${st}.group: A|B|C|D`);
+      need(typeof r.licenseState === "boolean", `states.${st}.licenseState true/false`);
+      classes(`states.${st}.classes`, r.classes);
+      // A license state must say WHICH credential activates it, or the bonus never fires.
+      if (r.licenseState) need(r.classes?.repair && (r.classes.repair.allOf?.length || r.classes.repair.anyOf?.length), `states.${st}: licenseState needs a repair credential rule`);
+    }
+  } else if (key === "credentials") {
+    need(pos(v.maxFileMb) && v.maxFileMb <= 25, "maxFileMb 1-25");
+    need(Array.isArray(v.fileTypes) && v.fileTypes.length, "fileTypes required");
+    need(v.types && Object.keys(v.types).length, "types required");
+    for (const [k, t] of Object.entries(v.types || {})) {
+      need(/^[a-z0-9_]{2,40}$/.test(k), `types.${k}: lowercase_snake`);
+      need(typeof t.label === "string" && t.label, `types.${k}.label required`);
+      if (t.attestation) need(typeof t.text === "string" && t.text.length > 20, `types.${k}.text: the statement they sign`);
+      if (t.needsAreas) need(Array.isArray(t.areas) && t.areas.length, `types.${k}.areas required`);
+    }
+  } else if (key === "levels") {
+    need(Array.isArray(v.order) && v.order.length >= 2, "order: at least 2 levels");
+    for (const id of v.order || []) need(v.defs?.[id]?.label, `defs.${id}.label required`);
+    need(!v.rewardsMinLevel || (v.order || []).includes(v.rewardsMinLevel), "rewardsMinLevel must be a level");
+    for (const [id, d] of Object.entries(v.defs || {})) {
+      const r = d.requires || {};
+      if (r.minRating !== undefined) need(r.minRating >= 1 && r.minRating <= 5, `defs.${id}.requires.minRating 1-5`);
+      if (r.minOnTimeRate !== undefined) need(r.minOnTimeRate >= 0 && r.minOnTimeRate <= 1, `defs.${id}.requires.minOnTimeRate 0-1`);
+    }
+  } else if (key === "activation") {
+    need(typeof v.enabled === "boolean", "enabled true/false");
+    need(money(v.amountUsd) && v.amountUsd > 0 && v.amountUsd <= 500, "amountUsd 1-500");
+    need(Number.isInteger(v.spotLimit) && v.spotLimit >= 1 && v.spotLimit <= 10000, "spotLimit 1-10000");
+    need(date(v.startsAt) && date(v.signupEndsAt) && Date.parse(v.startsAt) < Date.parse(v.signupEndsAt), "startsAt < signupEndsAt");
+    need(Number.isInteger(v.earnWithinDays) && v.earnWithinDays >= 1 && v.earnWithinDays <= 730, "earnWithinDays 1-730");
+    need(Number.isInteger(v.forfeitBelowStars) && v.forfeitBelowStars >= 1 && v.forfeitBelowStars <= 5, "forfeitBelowStars 1-5");
+    need(typeof v.campaignId === "string" && /^[a-z0-9-]{3,40}$/.test(v.campaignId), "campaignId: lowercase-dashes");
+  } else if (key === "localPricing") {
+    need(pos(v.model?.intercept) && pos(v.model?.slope), "model.intercept and slope > 0");
+    need(pos(v.roundingDollars), "roundingDollars > 0");
+    need(pos(v.rateFloor) && pos(v.rateCeiling) && v.rateFloor < v.rateCeiling, "rateFloor < rateCeiling");
+    need(v.typicalRange?.lowPct > 0 && v.typicalRange.lowPct < 100 && v.typicalRange.highPct > 100 && v.typicalRange.highPct < 300, "typicalRange lowPct < 100 < highPct");
+    if (v.ruralDiscount) need(v.ruralDiscount.pct >= 0 && v.ruralDiscount.pct <= 50 && Array.isArray(v.ruralDiscount.areaTypes), "ruralDiscount.pct 0-50 + areaTypes");
+    for (const [c, o] of Object.entries(v.metroOverrides || {})) need(/^\d{5}$/.test(c) && pos(o.rate) && o.rate <= 300, `metroOverrides.${c}: 5-digit CBSA + rate`);
+    need(money(v.tripFee?.baseUsd) && money(v.tripFee?.perMileBeyondUsd) && count(v.tripFee?.includedMiles), "tripFee baseUsd, includedMiles, perMileBeyondUsd");
+    need(pos(v.minimumBillableHours) && v.minimumBillableHours <= 4, "minimumBillableHours 0-4");
+    for (const [k, f] of Object.entries(v.roadsideFlatUsd || {})) need(pos(f) && f < 1000, `roadsideFlatUsd.${k} > 0`);
   } else {
     e.push(`unknown config key "${key}"`);
   }

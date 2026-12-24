@@ -17,7 +17,7 @@ import { revealEffects, shouldReveal, validateRating, arrivedOnTime } from "./ra
 
 const iso = (t) => new Date(t).toISOString();
 
-export function makeRatings({ ddb, T, loadRatingsConfig }) {
+export function makeRatings({ ddb, T, loadRatingsConfig, onMechanicRated }) {
   const add = (mechanicUserId, counters) => {
     const names = {}, values = {}, parts = [];
     Object.entries(counters).forEach(([k, v], i) => { names[`#c${i}`] = k; values[`:c${i}`] = v; parts.push(`#c${i} :c${i}`); });
@@ -111,6 +111,8 @@ export function makeRatings({ ddb, T, loadRatingsConfig }) {
     }
     const fx = revealEffects(row, cfg.value);
     if (fx.mechanicStars != null) await add(row.mechanicUserId, { statRatingSum: fx.mechanicStars, statRatingCount: 1 });
+    // Level + activation forfeit (a rating below 3 while the bonus is reserved).
+    if (fx.mechanicStars != null && onMechanicRated) await onMechanicRated(row.mechanicUserId, fx.mechanicStars, now);
     if (row.customerUserId && (fx.neverMatch || fx.preferred)) {
       const names = {}, values = { ":now": iso(now) };
       let expr;

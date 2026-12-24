@@ -51,6 +51,9 @@ export function hardFilter(c, request, service, config) {
   if (!p.takingJobs) return "not_taking_jobs";
   if ((request.neverMatchMechanicIds || []).includes(p.mechanicUserId)) return "never_match";
   if ((request.excludeMechanicIds || []).includes(p.mechanicUserId)) return "already_tried";
+  // STATE LAW before skill: the class must be open for this mechanic's service state,
+  // credentials and background check (onboarding.mjs eligibility(), stored on the profile).
+  if (service.serviceClass && !(p.eligibleClasses || []).includes(service.serviceClass)) return "not_eligible_in_state";
   const cap = p.capabilities?.[service.capability];
   if (!cap) return "missing_capability";
   if (cap.status === "paused") return "capability_paused";

@@ -31,6 +31,8 @@
  *   The card fee is not taxed (it is computed after tax).
  */
 
+import { PREAUTH_DEFAULT, RETRY_DEFAULT, ALERTS_DEFAULT, validateHoldConfig } from "./preauth.mjs";
+
 export const PAYMENTS_DEFAULT = {
   provider: "stripe",
   mode: "test",                 // "test" requires an sk_test_ key; a live key is refused (and vice versa)
@@ -56,6 +58,10 @@ export const PAYMENTS_DEFAULT = {
   },
   receipts: { email: true },
   publishableKey: null,         // pk_test_... per env (public); returned with setup-intent
+  // Round 5 (preauth.mjs): card holds, automatic retries of failed charges, ops alerts.
+  preauth: PREAUTH_DEFAULT,
+  retry: RETRY_DEFAULT,
+  alerts: ALERTS_DEFAULT,
 };
 
 const TXCD = /^txcd_\d{8}$/;
@@ -81,6 +87,7 @@ export function validatePayments(v) {
     need(typeof v.publishableKey === "string" && /^pk_(test|live)_[A-Za-z0-9]{10,}$/.test(v.publishableKey), "publishableKey: pk_test_... | pk_live_... | null");
     need(!v.publishableKey?.startsWith?.("pk_") || v.publishableKey.startsWith(`pk_${v.mode}_`), "publishableKey must match mode");
   }
+  e.push(...validateHoldConfig(v));
   return e;
 }
 
@@ -203,7 +210,7 @@ export function lateFeeCents(subtotalUsd, policy) {
 }
 
 /** Customer payment state shown on a request. */
-export const PAY_STATUSES = ["none", "card_saved", "processing", "charged", "failed", "requires_action", "refunded", "partially_refunded"];
+export const PAY_STATUSES = ["none", "card_saved", "authorized", "auth_failed", "processing", "charged", "failed", "failed_final", "requires_action", "refunded", "partially_refunded"];
 export function paymentView(row, hasCard) {
   const p = row?.payment || {};
   const status = p.status && p.status !== "none" ? p.status : hasCard ? "card_saved" : "none";
@@ -212,10 +219,16 @@ export function paymentView(row, hasCard) {
   if (p.chargedAt) out.chargedAt = p.chargedAt;
   if (p.refundedAmount) out.refundedAmount = p.refundedAmount;
   if (status === "requires_action" && p.actionUrl) out.actionUrl = p.actionUrl;
-  if (status === "failed" && p.failureMessage) out.failureMessage = p.failureMessage;
+  if (["failed", "failed_final", "auth_failed", "requires_action"].includes(status) && p.failureMessage) out.failureMessage = p.failureMessage;
   if (p.card) out.card = p.card;
+  // Round 5: card hold + automatic retries. holdProblem = the auth_failed / requires_action is about the HOLD (before the visit).
+  out.hold = p.hold || { status: "none", amount: null };
+  if (p.holdProblem) out.holdProblem = true;
+  if (p.retry) out.retry = { attempt: p.retry.attempt, ...(p.retry.nextAt ? { nextAt: p.retry.nextAt } : {}) };
+  if (p.capturedFromHold != null) out.capturedFromHold = p.capturedFromHold;
   if (p.lateFee) out.lateFee = { status: p.lateFee.status, amount: p.lateFee.amount, reason: p.lateFee.reason || null, at: p.lateFee.at,
-    ...(p.lateFee.status === "requires_action" && p.lateFee.actionUrl ? { actionUrl: p.lateFee.actionUrl } : {}) };
+    ...(p.lateFee.status === "requires_action" && p.lateFee.actionUrl ? { actionUrl: p.lateFee.actionUrl } : {}),
+    ...(p.lateFee.fromHold ? { fromHold: true } : {}), ...(p.lateFee.retry ? { retry: { attempt: p.lateFee.retry.attempt, ...(p.lateFee.retry.nextAt ? { nextAt: p.lateFee.retry.nextAt } : {}) } } : {}) };
   return out;
 }
 

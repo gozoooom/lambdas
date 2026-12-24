@@ -64,6 +64,15 @@
  *   GET  /MechanicConnectReturn?r=return|refresh  PUBLIC. 302 -> carsidomechanic-<env>://stripe-connect/<r>
  *   Direct: payments-refund {requestId, amount?, note, by} | payments-get | payments-late-fee-quote
  *           | payments-charge-late-fee {requestId, reason} | payments-dev-fixture (DEV + test mode only)
+ *   ROUND 5 (Dec 24 2026, DEV, Stripe TEST; preauth.mjs rules, paymentsHolds.mjs I/O, opsAlerts.mjs): card HOLDS
+ *     (manual-capture PI on the mechanic's account) at booking (<= preauth.atBookingIfWithinDays) or preauth.hoursBefore
+ *     the start (sweep); hold failures -> auth_failed | requires_action + email/push, retried, free auto-cancel at
+ *     preauth.cancelIfNoHoldHoursBefore; capture at completion (<= held; approve-change adds a delta hold); late fee
+ *     captured from the hold; automatic retries of failed charges (payments.retry.scheduleHours) -> failed_final;
+ *     alerts (budget 80/100%, failed_final, auto-cancel) -> payments.alerts (email; Slack once slackChannelId is set).
+ *     /ServicePayments adds retry-hold {requestId}; payment-action kind "hold". Detail payment.hold / payment.retry;
+ *     mechanic jobs carry paymentSecured.  Direct: payments-sweep {now?, requestIds?} | payments-budget-check
+ *     {month, absorbedUsd?, reset?} (DEV) | payments-staff-retry {requestId, by}
  *
  * DIRECT INVOKE ONLY (IAM; no gateway route, so no customer or mechanic can reach these):
  *   {action:"match", request}                          rank mechanics for a booking request
@@ -137,6 +146,8 @@ import { makePayments } from "./paymentsStore.mjs";
 import { connectReturnTarget } from "./payments.mjs";
 import { makeStripe } from "./stripeClient.mjs";
 import { makePaymentEmailer } from "./paymentEmail.mjs";
+import { makeOpsAlerts } from "./opsAlerts.mjs";
+import { FROM as SERVICE_FROM } from "./serviceEmail.mjs";
 import { quoteIdFor } from "./serviceRequestsStore.mjs";
 import { formatLocalTime } from "./push.mjs";
 import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
@@ -942,6 +953,10 @@ function paymentsFor(T) {
     stripeFor: (mode) => makeStripe({ env: T.env, mode, secretFor: secretValue }), secretFor: secretValue,
     sendEmail: makePaymentEmailer({ ses, SendEmailCommand, env: T.env }), lookupZip, quoteIdFor,
     notifyCustomer: (id, kind, data) => extrasFor(T).notifyCustomer(id, kind, data),
+    // Round 5 (holds / retries / alerts, paymentsHolds.mjs)
+    pushMechanic: makePush({ ddb, T, GetCommand, UpdateCommand }),
+    opsAlert: makeOpsAlerts({ env: T.env, ses, SendEmailCommand, from: SERVICE_FROM, secretFor: secretValue }),
+    onRequestEnded: (row, status, now) => serviceFor(T).hooks.onRequestEnded(row, status, now), // voucher back + reminders off
   });
 }
 /** Booking -> bill on the booked mechanic's account; completion -> the ONE direct charge. After the existing hooks. */
@@ -950,7 +965,17 @@ function withPayments(T, h) {
     ...h,
     async onBooked(row, job, now) {
       if (h.onBooked) await h.onBooked(row, job, now);
-      if (row.kind === "service") await paymentsFor(T).onBooked(row, job, now).catch((e) => console.warn("payments.onBooked", e.code || e.message));
+      if (row.kind === "service") {
+        const pay = paymentsFor(T);
+        await pay.onBooked(row, job, now).catch((e) => console.warn("payments.onBooked", e.code || e.message));
+        // Round 5: card hold now (visit within preauth.atBookingIfWithinDays) or scheduled for preauth.hoursBefore the start.
+        await pay.holds.onBooked(row, job, now).catch((e) => console.warn("holds.onBooked", e.code || e.message));
+      }
+    },
+    async onRequestEnded(row, status, now) {
+      if (h.onRequestEnded) await h.onRequestEnded(row, status, now);
+      // no_match -> release the hold now; cancelled -> after preauth.releaseGraceMinutes (a late fee may be captured from it first).
+      if (row.kind === "service") await paymentsFor(T).holds.onRequestEnded(row.requestId, status, now).catch((e) => console.warn("holds.onRequestEnded", e.code || e.message));
     },
     async onServiceJobCompleted(job, now) {
       if (h.onServiceJobCompleted) await h.onServiceJobCompleted(job, now);
@@ -993,6 +1018,19 @@ async function serviceHttp(event, context, T, now, path) {
     ? await svc.voucherHttp(event.httpMethod, caller, body, now)
     : await svc.customerHttp(event.httpMethod, caller, event.queryStringParameters || {}, body, now);
   const { http = 200, ...rest } = r;
+  // Round 5 (card holds): extra work approved -> its own hold; free cancel -> release; accepted new time -> re-time the hold.
+  const act = event.httpMethod === "POST" ? str(body.action, 40) : null;
+  const rid = str(body.requestId, 80);
+  if (http === 200 && rid && !path.endsWith("/ServiceVoucher") && !rest.idempotent) {
+    const hp = pay.holds;
+    const after = act === "approve-change" && body.approve === true ? hp.onChangeApproved(rid, now)
+      : act === "cancel" && !rest.preview ? hp.release(rid, rest.lateFee ? "cancelled_after_fee" : "customer_cancel", now)
+      : act === "accept-reschedule" ? hp.onRescheduled(rid, now) : null;
+    if (after) {
+      await after.catch((e) => console.warn(`holds.${act}`, e.code || e.message));
+      if (rest.request?.requestId) rest.request = await svc.customerHttp("GET", caller, { requestId: rid }, {}, now).then((g) => g.request || rest.request).catch(() => rest.request);
+    }
+  }
   if (!path.endsWith("/ServiceVoucher")) {
     if (rest.request?.requestId) rest.request = await pay.decorateDetail(rest.request, caller.userId, now).catch((e) => { console.warn("payments.decorate", e.message); return rest.request; });
     if (http === 200 && rest.mode === "instant" && str(body.action, 40) === "price-preview") rest.bill = await pay.previewBill(rest, now).catch(() => null);
@@ -1055,8 +1093,20 @@ async function mechanicJobs(event, context, T, now) {
     let r;
     if (action === "post-location") r = await x.live.post(caller.userId, await getProfile(T, caller.userId), body, now);
     else if (action === "propose-reschedule") r = await x.policy.mechanicPropose(caller.userId, body, now);
-    else if (action === "accept-reschedule" || action === "decline-reschedule") r = await x.policy.mechanicRespond(caller.userId, body, action === "accept-reschedule", now);
-    else if (action === "no-show") r = await x.policy.customerNoShow(caller.userId, body, now);
+    else if (action === "accept-reschedule" || action === "decline-reschedule") {
+      r = await x.policy.mechanicRespond(caller.userId, body, action === "accept-reschedule", now);
+      if (action === "accept-reschedule" && (r.http || 200) < 300 && !r.idempotent) {
+        const j = (await ddb.send(new GetCommand({ TableName: T.job, Key: { jobId: str(body.jobId, 80) } }))).Item;
+        if (j?.requestId) await paymentsFor(T).holds.onRescheduled(j.requestId, now).catch((e) => console.warn("holds.onRescheduled", e.code || e.message));
+      }
+    } else if (action === "no-show") {
+      r = await x.policy.customerNoShow(caller.userId, body, now);
+      // The fee was captured from the hold (or charged); whatever is still held goes back now.
+      if ((r.http || 200) < 300) {
+        const j = (await ddb.send(new GetCommand({ TableName: T.job, Key: { jobId: str(body.jobId, 80) } }))).Item;
+        if (j?.requestId) await paymentsFor(T).holds.release(j.requestId, "no_show", now).catch((e) => console.warn("holds.release", e.code || e.message));
+      }
+    }
     else if (action === "findings-upload-url") r = await x.findings.uploadUrl(caller.userId, body);
     else r = await x.findings.record(caller.userId, body, now);
     const { http = 200, ...rest } = r;
@@ -1121,9 +1171,34 @@ async function direct(event, T, now, context) {
     case "sweep-offers": {
       const offers = await withFlush(dispatcherFor(T), (d) => d.sweep(now));
       const quotes = await serviceFor(T).sweepQuotes(now);
-      let rem = {};
+      let rem = {}, pays = {};
       try { rem = await extrasFor(T).reminders.sweep(now); } catch (e) { console.warn("reminders.sweep", e.message); rem = { remindersError: e.message }; }
-      return { ...offers, ...quotes, ...rem };
+      // Round 5: scheduled card holds, hold retries / re-auth / auto-cancel, automatic charge retries.
+      try { pays = await paymentsFor(T).holds.sweep(now); } catch (e) { console.warn("payments.sweep", e.message); pays = { paymentsError: e.message }; }
+      return { ...offers, ...quotes, ...rem, ...pays };
+    }
+    case "payments-sweep": {
+      // Injectable clock for tests (IAM direct invoke only), same rule as sweep-reminders: an injected now needs requestIds.
+      const at = event.now ? Date.parse(event.now) : now;
+      if (!Number.isFinite(at)) return { error: "now must be an ISO time" };
+      const only = Array.isArray(event.requestIds) ? event.requestIds.map((x) => str(x, 80)).filter(Boolean).slice(0, 50) : null;
+      if (event.now && !only) return { error: "requestIds required with an injected now" };
+      return paymentsFor(T).holds.sweep(at, { only });
+    }
+    case "payments-budget-check":
+      // DEV + test mode only: inject the month's absorbed amount and run the 80% / 100% alert check (month "2099-01" for tests).
+      return paymentsFor(T).devBudgetCheck(event, now);
+    case "payments-staff-retry": {
+      // Staff "retry now" (ZoooomInternalServicePayments can forward it): service charge with the customer's current card, or the hold.
+      const rq = str(event.requestId, 80);
+      if (!str(event.by, 120)?.startsWith("staff:")) return { error: "by required (staff:<email>)" };
+      const pay = paymentsFor(T);
+      const c = await pay.on();
+      if (!c) return { error: "payments_disabled" };
+      const row = (await ddb.send(new GetCommand({ TableName: T.request, Key: { requestId: rq } }))).Item;
+      if (!row) return { error: "not_found" };
+      const r = row.payment?.holdProblem ? await pay.holds.retryHold(rq, now) : await pay.retryChargeCore(c, rq, now);
+      return { ok: true, by: event.by, result: r?.status || r?.error || r?.skipped || null };
     }
     case "sweep-reminders": {
       // Injectable clock for tests: IAM direct invoke only (no gateway route reaches this).

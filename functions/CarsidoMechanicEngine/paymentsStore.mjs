@@ -26,17 +26,25 @@ import {
 import { effectivePlan } from "./plans.mjs";
 import { voucherDecision } from "./serviceRequests.mjs";
 import { SITE } from "./serviceEmail.mjs";
+import { makeHolds } from "./paymentsHolds.mjs";
+import { alertsCfg } from "./preauth.mjs";
 
 const iso = (t) => new Date(t).toISOString();
 const str = (v, max = 120) => (typeof v === "string" ? v.trim().slice(0, max) : undefined);
 const err = (http, error, extra = {}) => ({ http, error, ...extra });
 const ccf = (e) => e?.name === "ConditionalCheckFailedException";
 const hmacHex = (secret, s) => createHmac("sha256", secret).update(s, "utf8").digest("hex");
-const TEST_CARDS = { visa: "pm_card_visa", auth_required: "pm_card_authenticationRequired", auth_on_setup: "pm_card_authenticationRequiredOnSetup", decline: "pm_card_chargeCustomerFail" };
+// 4242 | 4000 0025 0000 3155 (3-D Secure, attached without setup) | 3155 via setup | 4000 0000 0000 0341 (attaches, charges fail)
+// | 4000 0000 0000 9995 (insufficient funds, attached without setup)
+const TEST_CARDS = { visa: "pm_card_visa", auth_required: "pm_card_authenticationRequired", auth_on_setup: "pm_card_authenticationRequiredOnSetup", decline: "pm_card_chargeCustomerFail",
+  insufficient_funds: "pm_card_visa_chargeDeclinedInsufficientFunds" };
+const ATTACH_ONLY = new Set(["auth_required", "insufficient_funds"]);
 
-export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secretFor, sendEmail, lookupZip, quoteIdFor, notifyCustomer = null, log = console }) {
+export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secretFor, sendEmail, lookupZip, quoteIdFor, notifyCustomer = null,
+  pushMechanic = null, opsAlert = null, onRequestEnded = null, log = console }) {
   const { GetCommand, PutCommand, UpdateCommand, QueryCommand } = cmd;
   const env = T.env;
+  let holds; // Round 5 (paymentsHolds.mjs), built at the end with this module's helpers
 
   // ── config ──────────────────────────────────────────────────────────────
   async function cfg() {
@@ -135,13 +143,19 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
         metadata: { carsidoUserId: caller.userId, env } });
       return { http: 200, clientSecret: si.client_secret, setupIntentId: si.id, publishableKey: c.value.publishableKey || null };
     }
-    if (action === "cards") { const r = await listCards(c, caller.userId); return { http: 200, cards: r.cards, defaultPaymentMethodId: r.defaultId, publishableKey: c.value.publishableKey || null }; }
+    if (action === "cards") {
+      const r = await listCards(c, caller.userId);
+      // A card saved in the browser shows up here first: queue every failed hold of this customer for the next sweep minute.
+      if (r.defaultId && holds.on(c)) await holds.onCardChanged(caller.userId, Date.now(), { sync: false }).catch((e) => log.warn("holds.onCardChanged", e.message));
+      return { http: 200, cards: r.cards, defaultPaymentMethodId: r.defaultId, publishableKey: c.value.publishableKey || null };
+    }
     if (action === "set-default") {
       const o = await ownedPm(c, caller.userId, str(b.paymentMethodId, 80));
       if (!o) return err(404, "card_not_found");
       await stripe(c).post(`/v1/customers/${o.row.stripeCustomerId}`, { invoice_settings: { default_payment_method: o.pm.id } });
       const r = await listCards(c, caller.userId);
-      return { http: 200, cards: r.cards, defaultPaymentMethodId: r.defaultId };
+      const holdRetries = holds.on(c) ? await holds.onCardChanged(caller.userId, Date.now(), { sync: true }).catch((e) => { log.warn("holds.onCardChanged", e.message); return []; }) : [];
+      return { http: 200, cards: r.cards, defaultPaymentMethodId: r.defaultId, ...(holdRetries.length ? { holdRetries: holdRetries.map((h) => ({ requestId: h.requestId, status: h.status || h.skipped || null })) } : {}) };
     }
     if (action === "remove") {
       const o = await ownedPm(c, caller.userId, str(b.id || b.paymentMethodId, 80));
@@ -151,9 +165,25 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
       const r = await listCards(c, caller.userId);
       return { http: 200, cards: r.cards, defaultPaymentMethodId: r.defaultId };
     }
-    if (action === "retry") return retryCharge(c, caller.userId, str(b.requestId, 80), Date.now());
-    if (action === "payment-action") return paymentAction(c, caller.userId, str(b.requestId, 80), str(b.kind, 20) || "service");
-    return err(400, "unknown_action", { actions: ["setup-intent", "cards", "set-default", "remove", "retry", "payment-action"] });
+    if (action === "retry-hold" || action === "retry") {
+      const rid = str(b.requestId, 80);
+      const row = await getRow(rid);
+      if (!row || row.customerUserId !== caller.userId || row.kind !== "service") return err(404, "not_found");
+      // One "Try again" button: a hold problem retries the hold, a failed charge retries the charge.
+      if (action === "retry-hold" || row.payment?.holdProblem) {
+        const r = await holds.retryHold(rid, Date.now());
+        if (r?.skipped === "nothing_to_retry" && action === "retry-hold") return err(409, "nothing_to_retry", { status: row.payment?.status || "none" });
+        return { http: 200, payment: paymentView(await getRow(rid), true), result: r?.status || r?.skipped || (r?.busy ? "busy" : null) };
+      }
+      return retryCharge(c, caller.userId, rid, Date.now());
+    }
+    if (action === "payment-action") {
+      const rid = str(b.requestId, 80);
+      const kind = str(b.kind, 20);
+      if (kind === "hold" || (!kind && (await getRow(rid))?.payment?.holdProblem)) return holds.holdAction(c, caller.userId, rid);
+      return paymentAction(c, caller.userId, rid, kind || "service");
+    }
+    return err(400, "unknown_action", { actions: ["setup-intent", "cards", "set-default", "remove", "retry", "retry-hold", "payment-action"] });
   }
 
   // ── mechanics: Connect Express ─────────────────────────────────────────
@@ -293,7 +323,8 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     const profile = mechanicUserId ? await getProfile(mechanicUserId) : null;
     const acctId = profile?.stripeConnect?.chargesEnabled ? profile.stripeConnect.accountId : null;
     const perJobFeeUsd = profile ? effectivePlan(profile, plans, now).perJobFeeUsd || 0 : 0;
-    const absorbed = await absorbedThisMonth(now);
+    // alerts.stopAbsorbingAtBudget=false: keep absorbing past the monthly budget (the cap is then ignored).
+    const absorbed = alertsCfg(c.value)?.stopAbsorbingAtBudget === false ? 0 : await absorbedThisMonth(now);
     const items = taxLineItems(serviceLines, customerFees.value, now, absorbed, c.value.tax.codes || {});
     let tax = { taxCents: 0, taxStatus: c.value.tax.enabled ? "at_booking" : "disabled" };
     if (c.value.enabled && acctId) {
@@ -426,9 +457,10 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     if (!c || !c.value.chargeOnComplete) return { skipped: "payments_disabled" };
     let row = await getRow(job.requestId);
     if (!row) return { skipped: "no_request" };
-    if (["charged", "processing", "requires_action", "refunded", "partially_refunded"].includes(row.payment?.status)) return { idempotent: true, status: row.payment.status };
+    const st0 = row.payment?.holdProblem ? null : row.payment?.status; // a hold problem (auth_failed / requires_action) is not a charge state
+    if (["charged", "processing", "requires_action", "refunded", "partially_refunded"].includes(st0)) return { idempotent: true, status: row.payment.status };
     // One flow per request: claim the charge row (a retried "completed" or a parallel call sees it).
-    if (row.payment?.status === "failed" && !force) return { idempotent: true, status: "failed" }; // retried via the customer "retry" action / staff
+    if (["failed", "failed_final"].includes(st0) && !force) return { idempotent: true, status: st0 }; // retried automatically / customer "retry" / staff
     const claimKey = { pk: `req#${row.requestId}`, sk: "charge" };
     const claimed = await claimCharge(claimKey, job, now);
     if (!claimed) return { idempotent: true, status: (await getRow(row.requestId))?.payment?.status || "processing" };
@@ -440,16 +472,40 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     if (bill.taxStatus === "unavailable" && row.bills?.booking?.taxStatus === "calculated") bill.taxStatus = "from_booking";
     await setRequest(row.requestId, { bill, bills: { ...(row.bills || {}), completion: bill } });
     if (!acctId) return finishFailed(row, bill, { code: "no_connected_account", message: "Mechanic payouts are not set up" }, now);
-    if (bill.split.chargeCents < 50) return finishFailed(row, bill, { code: "amount_too_small", message: "Total below $0.50" }, now);
 
-    const r = await chargeOnce(c, { requestId: row.requestId, kind: "service", amountCents: bill.split.chargeCents, applicationFeeCents: bill.split.applicationFeeCents,
-      customerUserId: row.customerUserId, acctId, description: "Carsido mobile mechanic service", metadata: { jobId: job.jobId } }).catch((e) => ({ status: "failed", failure: { code: e.code || "stripe_error", message: e.message } }));
+    // Round 5: capture from the card holds first (final <= held, primary then extra-work holds); only the rest is charged off-session.
+    let chargeCents = bill.split.chargeCents, feeCents = bill.split.applicationFeeCents, card = null, fromHolds = false;
+    const prior = (await getP(claimKey.pk, claimKey.sk))?.parts || [];
+    if (prior.length) { // captured on an earlier attempt: only what is left
+      fromHolds = true;
+      const got = prior.reduce((s, p) => s + p.cents, 0), gotFee = prior.reduce((s, p) => s + (p.feeCents || 0), 0);
+      chargeCents = Math.max(0, chargeCents - got); feeCents = Math.max(0, Math.min(chargeCents, feeCents - gotFee));
+    } else if (holds.on(c)) {
+      const cap = await holds.captureForCompletion(c, row, bill, acctId, now);
+      if (cap) {
+        fromHolds = cap.parts.length > 0;
+        if (fromHolds) await mergeP(claimKey.pk, claimKey.sk, { parts: cap.parts, connectedAccountId: acctId, card: cap.card || null });
+        chargeCents = cap.remainderCents; feeCents = cap.remainderFeeCents; card = cap.card;
+      }
+    }
+    if (fromHolds && chargeCents < 50) {
+      if (chargeCents > 0) await audit(row.requestId, "remainder_waived", { cents: chargeCents, reason: "below Stripe minimum" }, now);
+      return finalizeSucceeded(row.requestId, "service", null, now, { card });
+    }
+    if (chargeCents < 50) return finishFailed(row, bill, { code: "amount_too_small", message: "Total below $0.50" }, now);
+
+    const r = await chargeOnce(c, { requestId: row.requestId, kind: "service", amountCents: chargeCents, applicationFeeCents: feeCents,
+      customerUserId: row.customerUserId, acctId, description: fromHolds ? "Carsido mobile mechanic service (amount above the card hold)" : "Carsido mobile mechanic service",
+      metadata: { jobId: job.jobId, ...(fromHolds ? { part: "remainder" } : {}) } }).catch((e) => ({ status: "failed", failure: { code: e.code || "stripe_error", message: e.message } }));
     return applyResult(row.requestId, "service", r, bill, acctId, now);
   }
 
   async function claimCharge(key, job, now) {
+    // Captured hold parts and the retry bookkeeping survive a re-claim (a retry must never capture or count twice).
+    const prev = await getP(key.pk, key.sk);
+    const keep = prev ? Object.fromEntries(["parts", "firstFailedAt", "autoAttempts", "finalAt", "card"].filter((k) => prev[k] != null).map((k) => [k, prev[k]])) : {};
     try {
-      await ddb.send(new PutCommand({ TableName: T.payment, Item: { ...key, status: "creating", jobId: job.jobId, createdAt: iso(now) },
+      await ddb.send(new PutCommand({ TableName: T.payment, Item: { ...key, ...keep, status: "creating", jobId: job.jobId, createdAt: iso(now) },
         ConditionExpression: "attribute_not_exists(pk) OR #s = :failed OR (#s = :creating AND createdAt < :stale)",
         ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":failed": "failed_retryable", ":creating": "creating", ":stale": iso(now - 120000) } }));
       return true;
@@ -465,7 +521,8 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     return { status: "failed", failure };
   }
   const customerFailure = (f) => ({ no_card: "no saved card", card_declined: "card declined", insufficient_funds: "insufficient funds", expired_card: "card expired",
-    no_connected_account: "your mechanic's payouts aren't ready; we'll sort it out", authentication_required: "your bank needs you to confirm" }[f?.code] || "the card was not accepted");
+    no_connected_account: "your mechanic's payouts aren't ready; we'll sort it out", authentication_required: "your bank needs you to confirm",
+    hold_expired: "the card hold expired", do_not_honor: "card declined", lost_card: "card declined", stolen_card: "card declined" }[f?.code] || "the card was not accepted");
   const serviceName = (row) => (row?.draft?.serviceTypes || []).join(" + ").replace(/_/g, " ") || "service";
 
   /** Record a charge attempt result for "service" or "late_fee". */
@@ -493,23 +550,37 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     // failed
     await mergeP(`req#${requestId}`, sk, { status: "failed_retryable", paymentIntentId: r.pi?.id || null, connectedAccountId: acctId, clonedPm: r.clonedPm || null,
       failure: r.failure, amountCents: toCents(amount), updatedAt: iso(now) });
+    const cNow = await cfg();
+    const retrying = !!holds.retryOn(cNow);
     if (kind === "service") {
       await setPayment(requestId, (cur) => ({ ...cur, status: "failed", amount, paymentIntentId: r.pi?.id || null, failureCode: r.failure?.code, failureMessage: customerFailure(r.failure), card: r.card || null, failedAt: iso(now) }));
-      await sendEmail("payment_failed", row.customerEmail, { firstName: row.customerFirstName, total: amount, service: serviceName(row), vehicle: row.draft?.vehicle, reason: customerFailure(r.failure) });
+      if (!retrying) await sendEmail("payment_failed", row.customerEmail, { firstName: row.customerFirstName, total: amount, service: serviceName(row), vehicle: row.draft?.vehicle, reason: customerFailure(r.failure) });
     } else {
-      await setPayment(requestId, (cur) => ({ ...cur, lateFee: { status: "failed", amount, paymentIntentId: r.pi?.id || null, reason: bill.reason, failureCode: r.failure?.code, at: iso(now) } }));
+      await setPayment(requestId, (cur) => ({ ...cur, lateFee: { ...(cur.lateFee?.retry ? { retry: cur.lateFee.retry } : {}), status: "failed", amount, paymentIntentId: r.pi?.id || null, reason: bill.reason, failureCode: r.failure?.code, at: iso(now) } }));
     }
     await audit(requestId, `${kind}_failed`, { failure: r.failure, paymentIntentId: r.pi?.id || null }, now);
-    return { status: "failed", amount, paymentIntentId: r.pi?.id || null, reason: r.failure?.code };
+    // Round 5: automatic retries (payments.retry.scheduleHours after the FIRST failure), then failed_final + staff alert.
+    const rt = retrying ? await holds.afterChargeFailure(cNow, requestId, kind, r.failure, now).catch((e) => { log.warn("afterChargeFailure", e.message); return null; }) : null;
+    return { status: rt?.final ? "failed_final" : "failed", amount, paymentIntentId: r.pi?.id || null, reason: r.failure?.code, ...(rt?.nextAt ? { nextRetryAt: rt.nextAt } : {}) };
   }
 
   /** PaymentIntent succeeded (inline or via webhook): tax transaction, top-up transfer, receipt. Once. */
-  async function finalizeSucceeded(requestId, kind, pi, now, { card } = {}) {
+  async function finalizeSucceeded(requestId, kind, pi, now, { card, parts: newParts } = {}) {
     const row = await getRow(requestId);
     if (!row) return { status: "charged" };
     const sk = kind === "service" ? "charge" : "latefee";
     const claim = await getP(`req#${requestId}`, sk);
     const acctId = claim?.connectedAccountId || row.bill?.connectedAccountId || null;
+    // Service = every captured hold part (Round 5) + the off-session PaymentIntent (if any), one receipt.
+    let parts = null;
+    if (kind === "service") {
+      parts = [...(claim?.parts || [])];
+      for (const p of newParts || []) if (!parts.some((q) => q.id === p.id)) parts.push(p);
+      if (pi && !parts.some((q) => q.id === pi.id)) parts.push({ id: pi.id, cents: pi.amount_received || pi.amount, feeCents: pi.application_fee_amount || 0, kind: "charge" });
+      if (!parts.length) return { status: "failed", reason: "nothing_captured" };
+      pi = { ...(pi || {}), id: parts[0].id, amount: parts.reduce((s, p) => s + p.cents, 0), amount_received: parts.reduce((s, p) => s + p.cents, 0),
+        application_fee_amount: parts.reduce((s, p) => s + (p.feeCents || 0), 0), payment_method: pi?.payment_method };
+    }
     const amount = toUsd(pi.amount_received || pi.amount);
     const already = kind === "service" ? row.payment?.status === "charged" || row.payment?.status?.includes?.("refunded") : row.payment?.lateFee?.status === "charged";
     if (already) return { status: "charged", idempotent: true, amount, paymentIntentId: pi.id };
@@ -542,14 +613,16 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
         }
       }
       await mergeP(`req#${requestId}`, sk, { status: "charged", paymentIntentId: pi.id, connectedAccountId: acctId, amountCents: pi.amount, applicationFeeCents: pi.application_fee_amount || 0,
-        transfer, taxTransactionId, card: chargeCard, chargedAt: iso(now), updatedAt: iso(now) });
-      const r = await setPayment(requestId, (cur) => ({ ...cur, status: "charged", amount, paymentIntentId: pi.id, chargedAt: iso(now), card: chargeCard,
-        applicationFee: toUsd(pi.application_fee_amount || 0), ...(transfer ? { carsidoTransfer: transfer } : {}), actionUrl: null, failureCode: null, failureMessage: null }),
+        transfer, taxTransactionId, card: chargeCard, chargedAt: iso(now), updatedAt: iso(now), parts, nextRetryAt: null });
+      const r = await setPayment(requestId, (cur) => { const { holdProblem, ...rest } = cur; return { ...rest, status: "charged", amount, paymentIntentId: pi.id, chargedAt: iso(now), card: chargeCard,
+        applicationFee: toUsd(pi.application_fee_amount || 0), ...(transfer ? { carsidoTransfer: transfer } : {}), actionUrl: null, failureCode: null, failureMessage: null, retry: null,
+        ...(parts.length > 1 || parts[0]?.kind !== "charge" ? { capturedFromHold: toUsd(parts.filter((p) => p.kind !== "charge").reduce((s, p) => s + p.cents, 0)) } : {}) }; },
       { onlyIf: (cur) => cur.status !== "charged" });
       if (r?.skipped) return { status: "charged", idempotent: true, amount, paymentIntentId: pi.id };
       if (bill?.split?.absorbedCents > 0) {
         await ddb.send(new UpdateCommand({ TableName: T.payment, Key: { pk: "budget", sk: iso(now).slice(0, 7) }, UpdateExpression: "ADD absorbedUsd :a",
           ExpressionAttributeValues: { ":a": toUsd(bill.split.absorbedCents) } })).catch(() => {});
+        await holds.checkBudget(iso(now).slice(0, 7), now).catch((e) => log.warn("budget alert", e.message)); // 80% / 100%, once per month each
       }
       await audit(requestId, "charged", { paymentIntentId: pi.id, amount, applicationFee: toUsd(pi.application_fee_amount || 0), transfer, taxTransactionId }, now);
       if (!c || c.value.receipts.email) {
@@ -561,7 +634,9 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     // late fee
     await mergeP(`req#${requestId}`, sk, { status: "charged", paymentIntentId: pi.id, connectedAccountId: acctId, amountCents: pi.amount, applicationFeeCents: pi.application_fee_amount || 0,
       card: chargeCard, reason: claim?.reason || null, chargedAt: iso(now), updatedAt: iso(now) });
-    const r = await setPayment(requestId, (cur) => ({ ...cur, lateFee: { status: "charged", amount, paymentIntentId: pi.id, reason: claim?.reason || cur.lateFee?.reason || null, at: iso(now) } }),
+    await mergeP(`req#${requestId}`, sk, { nextRetryAt: null });
+    const r = await setPayment(requestId, (cur) => ({ ...cur, lateFee: { status: "charged", amount, paymentIntentId: pi.id, reason: claim?.reason || cur.lateFee?.reason || null, at: iso(now),
+      ...(claim?.fromHold ? { fromHold: true } : {}) } }),
       { onlyIf: (cur) => cur.lateFee?.status !== "charged" });
     if (r?.skipped) return { status: "charged", idempotent: true, amount, paymentIntentId: pi.id };
     await audit(requestId, "late_fee_charged", { paymentIntentId: pi.id, amount, reason: claim?.reason }, now);
@@ -574,17 +649,31 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     const row = await getRow(requestId);
     if (!row || row.customerUserId !== customerUserId || row.kind !== "service") return err(404, "not_found");
     const claim = await getP(`req#${requestId}`, "charge");
-    if (row.payment?.status !== "failed" || !claim) return err(409, "nothing_to_retry", { status: row.payment?.status || "none" });
+    if (!["failed", "failed_final"].includes(row.payment?.status) || !claim) return err(409, "nothing_to_retry", { status: row.payment?.status || "none" });
+    const r = await retryChargeCore(c, requestId, now, { customer: true });
+    if (r?.http >= 400) return r;
+    return { http: 200, payment: paymentView(await getRow(requestId), true), ...(r?.result ? { result: r.result } : {}) };
+  }
+
+  /** One retry of the service charge with the customer's CURRENT default card (fresh clone). Customer, staff and the sweep use it. */
+  async function retryChargeCore(c, requestId, now, { customer = false } = {}) {
+    const row = await getRow(requestId);
+    const claim = await getP(`req#${requestId}`, "charge");
+    if (!row || !claim) return err(409, "nothing_to_retry");
+    const customerUserId = row.customerUserId;
     const job = row.jobId ? (await ddb.send(new GetCommand({ TableName: T.job, Key: { jobId: row.jobId } }))).Item : null;
     if (!claim.paymentIntentId) {
-      // No PaymentIntent was created (no card / no account at the time): run the completion charge again.
+      // No PaymentIntent was created (no card / no account at the time): run the completion charge again (captured hold parts are kept).
       if (!job || job.status !== "completed") return err(409, "job_not_completed");
       const r = await chargeOnComplete(job, now, { force: true });
-      return { http: 200, payment: paymentView(await getRow(requestId), true), result: r.status || r.idempotent };
+      return { status: r.status, result: r.status || r.idempotent };
     }
     const cust = await customerRow(customerUserId);
     const cards = await listCards(c, customerUserId);
-    if (!cards.defaultId) return err(402, "card_required");
+    if (!cards.defaultId) {
+      if (customer) return err(402, "card_required");
+      return applyResult(requestId, "service", { status: "failed", failure: { code: "no_card", message: "No saved card" } }, row.bills?.completion || row.bill, claim.connectedAccountId, now);
+    }
     const cloned = await clonePm(c, claim.connectedAccountId, cust.stripeCustomerId, cards.defaultId, requestId, `retry${Date.now()}`);
     const x = await confirmOffSession(c, claim.connectedAccountId, claim.paymentIntentId, cloned.id);
     let r;
@@ -598,8 +687,7 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
       const a = await actionLink(c, claim.connectedAccountId, claim.paymentIntentId, cloned.id, requestId);
       r.actionUrl = a.url;
     }
-    await applyResult(requestId, "service", r, row.bills?.completion || row.bill, claim.connectedAccountId, now);
-    return { http: 200, payment: paymentView(await getRow(requestId), true) };
+    return applyResult(requestId, "service", r, row.bills?.completion || row.bill, claim.connectedAccountId, now);
   }
 
   /** For a requires_action payment: what the browser needs to finish it with Stripe.js (or the hosted link). */
@@ -627,7 +715,7 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     return { amount: toUsd(lateFeeCents(subtotal, p)), currency: "USD", basis: "estimate_subtotal", pct: p.lateFeePct, minUsd: p.lateFeeMinUsd, policyVersion: cancellationPolicy.version };
   }
 
-  async function chargeLateFee(requestId, reason, now = Date.now()) {
+  async function chargeLateFee(requestId, reason, now = Date.now(), { auto = false } = {}) {
     const why = ["late_cancel", "no_show"].includes(reason) ? reason : "late_cancel";
     const c = await on();
     if (!c) return { status: "skipped", amount: 0, reason: "payments_disabled" };
@@ -639,14 +727,17 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     const profile = row.mechanicUserId ? await getProfile(row.mechanicUserId) : null;
     const acctId = profile?.stripeConnect?.chargesEnabled ? profile.stripeConnect.accountId : null;
     if (!acctId) return { status: "skipped", amount: q.amount, reason: "no_connected_account" };
-    if (!(await hasCard(c, row.customerUserId))) {
+    const pre = holds.on(c) ? await holds.getPre(requestId) : null;
+    const hasHold = !!pre?.holds?.some((h) => h.status === "held" && h.acct === acctId);
+    if (!hasHold && !(await hasCard(c, row.customerUserId))) {
       await setPayment(requestId, (cur) => ({ ...cur, lateFee: { status: "skipped", amount: q.amount, reason: why, failureCode: "no_card", at: iso(now) } }));
       return { status: "skipped", amount: q.amount, reason: "no_card" };
     }
     const prevFee = await getP(`req#${requestId}`, "latefee");
     const attempt = (prevFee?.attempt || 0) + 1;
+    const keep = prevFee ? Object.fromEntries(["firstFailedAt", "autoAttempts", "finalAt"].filter((k) => prevFee[k] != null).map((k) => [k, prevFee[k]])) : {};
     try {
-      await ddb.send(new PutCommand({ TableName: T.payment, Item: { pk: `req#${requestId}`, sk: "latefee", status: "creating", reason: why, connectedAccountId: acctId, amountCents: toCents(q.amount), policyVersion: q.policyVersion, attempt, createdAt: iso(now) },
+      await ddb.send(new PutCommand({ TableName: T.payment, Item: { pk: `req#${requestId}`, sk: "latefee", ...keep, status: "creating", reason: why, connectedAccountId: acctId, amountCents: toCents(q.amount), policyVersion: q.policyVersion, attempt, createdAt: iso(now) },
         ConditionExpression: "attribute_not_exists(pk) OR #s = :f", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":f": "failed_retryable" } }));
     } catch (e) {
       if (!ccf(e)) throw e;
@@ -654,6 +745,12 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
       return { ...(fresh?.payment?.lateFee || { status: "processing", amount: q.amount }), idempotent: true };
     }
     const fee = Math.round(toCents(q.amount) * (c.value.applicationFee.lateFeePct || 0) / 100);
+    // Round 5: a card hold exists -> capture the fee from it (partial capture; Stripe releases the rest). Else off-session.
+    const fromHold = hasHold ? await holds.captureLateFee(c, requestId, toCents(q.amount), fee, acctId, now).catch((e) => { log.warn("captureLateFee", e.message); return null; }) : null;
+    if (fromHold) {
+      await mergeP(`req#${requestId}`, "latefee", { fromHold: true, paymentIntentId: fromHold.pi.id, connectedAccountId: acctId });
+      return applyResult(requestId, "late_fee", fromHold, { amount: q.amount, reason: why }, acctId, now);
+    }
     const r = await chargeOnce(c, { requestId, kind: "late_fee", amountCents: toCents(q.amount), applicationFeeCents: fee, customerUserId: row.customerUserId, acctId,
       description: why === "no_show" ? "Missed appointment fee" : "Late cancellation fee", metadata: { reason: why, policyVersion: String(q.policyVersion) }, attempt })
       .catch((e) => ({ status: "failed", failure: { code: e.code || "stripe_error", message: e.message } }));
@@ -688,7 +785,9 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
           amountRefunded: toUsd(late?.refundedCents || 0), refundable: late?.status === "charged" ? toUsd(late.amountCents - (late.refundedCents || 0)) : 0 } : null,
         refunds,
       },
-      internal: { paymentIntentId: charge?.paymentIntentId || null, connectedAccountId: charge?.connectedAccountId || null,
+      hold: p.hold || null, retry: p.retry || null,
+      internal: { paymentIntentId: charge?.paymentIntentId || null, connectedAccountId: charge?.connectedAccountId || null, parts: charge?.parts || null,
+        holds: (items.find((x) => x.sk === "preauth")?.holds || []).map((h) => ({ id: h.id, kind: h.kind, amount: toUsd(h.amountCents), status: h.status, expiresAt: h.expiresAt || null, purpose: h.purpose || null })),
         applicationFee: charge?.applicationFeeCents != null ? toUsd(charge.applicationFeeCents) : null, carsidoTransfer: charge?.transfer || null,
         split: bill?.split ? Object.fromEntries(Object.entries(bill.split).map(([k, v]) => [k.replace(/Cents$/, ""), toUsd(v)])) : null,
         configVersion: bill?.configVersion || null },
@@ -713,9 +812,21 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     if (cents > left) return { error: "state_changed", reason: "more_than_refundable", maxRefund: toUsd(left) };
     const s = stripe(c);
     const n = (claim.refunds || []).length + 1;
-    const refund = await s.post("/v1/refunds", { payment_intent: claim.paymentIntentId, amount: cents, ...(Number(claim.applicationFeeCents || 0) > 0 ? { refund_application_fee: true } : {}), reason: "requested_by_customer",
-      metadata: { carsidoRequestId: requestId, by, env, kind } }, { account: claim.connectedAccountId, idempotencyKey: `carsido-refund-${env}-${kind}-${requestId}-${n}-${cents}` });
-    const out = { refundId: refund.id, amount: toUsd(cents), status: refund.status };
+    // Round 5: a service paid from card holds has several PaymentIntents (primary hold, extra-work hold, off-session rest):
+    // refund them in order, each up to what is left on it. A single PaymentIntent keeps the original idempotency key.
+    const multi = Array.isArray(claim.parts) && claim.parts.length > 1;
+    const parts = multi ? claim.parts.map((p) => ({ ...p })) : [{ id: claim.paymentIntentId, cents: claim.amountCents, feeCents: Number(claim.applicationFeeCents || 0), refundedCents: refunded }];
+    let rest = cents; const made = [];
+    for (const [i, p] of parts.entries()) {
+      const room = p.cents - (p.refundedCents || 0);
+      if (rest <= 0 || room <= 0) continue;
+      const amt = Math.min(room, rest);
+      const rf = await s.post("/v1/refunds", { payment_intent: p.id, amount: amt, ...(Number(p.feeCents || 0) > 0 ? { refund_application_fee: true } : {}), reason: "requested_by_customer",
+        metadata: { carsidoRequestId: requestId, by, env, kind } }, { account: claim.connectedAccountId, idempotencyKey: multi ? `carsido-refund-${env}-${kind}-${requestId}-${n}-p${i}-${amt}` : `carsido-refund-${env}-${kind}-${requestId}-${n}-${cents}` });
+      p.refundedCents = (p.refundedCents || 0) + amt; rest -= amt; made.push(rf);
+    }
+    const refund = made[0];
+    const out = { refundId: refund.id, ...(made.length > 1 ? { refundIds: made.map((x) => x.id) } : {}), amount: toUsd(cents), status: refund.status };
     // Carsido's top-up (voucher / covered fees) comes back in the same proportion.
     if (kind === "service" && claim.transfer?.id) {
       const back = Math.round(toCents(claim.transfer.amount) * cents / claim.amountCents) - 0;
@@ -730,10 +841,11 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
       { account: claim.connectedAccountId, idempotencyKey: `carsido-taxrev-${env}-${requestId}-${n}` }).then((x) => x.id).catch((e) => ({ error: e.code || e.message }));
     }
     const total = refunded + cents;
-    await ddb.send(new UpdateCommand({ TableName: T.payment, Key: { pk: `req#${requestId}`, sk }, UpdateExpression: "SET refundedCents = :t, refunds = list_append(if_not_exists(refunds, :e), :r), updatedAt = :n",
+    await ddb.send(new UpdateCommand({ TableName: T.payment, Key: { pk: `req#${requestId}`, sk }, UpdateExpression: `SET refundedCents = :t, refunds = list_append(if_not_exists(refunds, :e), :r), updatedAt = :n${multi ? ", parts = :parts" : ""}`,
       // charge.refunded (webhook) may already have recorded this refund's total.
       ConditionExpression: "attribute_not_exists(refundedCents) OR refundedCents IN (:was, :t)",
-      ExpressionAttributeValues: { ":t": total, ":e": [], ":r": [{ id: refund.id, cents, by, note: str(note, 500), at: iso(now) }], ":n": iso(now), ":was": refunded } }));
+      ExpressionAttributeValues: { ":t": total, ":e": [], ":r": [{ id: refund.id, ...(made.length > 1 ? { ids: made.map((x) => x.id) } : {}), cents, by, note: str(note, 500), at: iso(now) }], ":n": iso(now), ":was": refunded,
+        ...(multi ? { ":parts": parts } : {}) } }));
     if (kind === "service") {
       await setPayment(requestId, (cur) => ({ ...cur, status: total >= claim.amountCents ? "refunded" : "partially_refunded", refundedAmount: toUsd(total) }));
     } else {
@@ -781,6 +893,8 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
       return "account_updated";
     }
     const requestId = obj.metadata?.carsidoRequestId;
+    // Round 5: card holds (manual capture) have their own handler (held / released / captured).
+    if (obj.metadata?.kind === "hold" && evt.type.startsWith("payment_intent.")) return holds.onWebhook(c, evt, obj, now);
     const kind = obj.metadata?.kind === "late_fee" ? "late_fee" : "service";
     if (evt.type.startsWith("payment_intent.")) {
       if (!requestId) return "no_request";
@@ -812,14 +926,26 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     }
     if (evt.type === "charge.refunded") {
       if (!requestId) return "no_request";
-      const claim = await getP(`req#${requestId}`, kind === "service" ? "charge" : "latefee");
-      if (!claim || claim.paymentIntentId !== obj.payment_intent) return "unknown_charge";
-      const refunded = obj.amount_refunded || 0;
-      if (refunded > Number(claim.refundedCents || 0)) {
+      // A captured hold's charge may belong to the service (parts) or to a late fee taken from the hold.
+      const sks = obj.metadata?.kind === "hold" ? ["charge", "latefee"] : [kind === "service" ? "charge" : "latefee"];
+      let claim = null, part = null;
+      for (const k of sks) {
+        const cl = await getP(`req#${requestId}`, k);
+        const ps = cl?.parts?.length > 1 ? cl.parts : cl ? [{ id: cl.paymentIntentId, cents: cl.amountCents, refundedCents: Number(cl.refundedCents || 0) }] : [];
+        const pt = ps.find((p) => p.id === obj.payment_intent);
+        if (pt) { claim = cl; part = pt; break; }
+      }
+      if (!claim) return "unknown_charge";
+      const multi = claim.parts?.length > 1;
+      const kindOf = claim.sk === "charge" ? "service" : "late_fee";
+      if ((obj.amount_refunded || 0) > Number(part.refundedCents || 0)) {
         // Refunded outside Carsido (the mechanic's dashboard): record it.
-        await ddb.send(new UpdateCommand({ TableName: T.payment, Key: { pk: claim.pk, sk: claim.sk }, UpdateExpression: "SET refundedCents = :r", ExpressionAttributeValues: { ":r": refunded } }));
+        part.refundedCents = obj.amount_refunded;
+        const refunded = multi ? claim.parts.reduce((s2, p) => s2 + (p.refundedCents || 0), 0) : obj.amount_refunded;
+        await ddb.send(new UpdateCommand({ TableName: T.payment, Key: { pk: claim.pk, sk: claim.sk }, UpdateExpression: `SET refundedCents = :r${multi ? ", parts = :p" : ""}`,
+          ExpressionAttributeValues: { ":r": refunded, ...(multi ? { ":p": claim.parts } : {}) } }));
         const status = refunded >= claim.amountCents ? "refunded" : "partially_refunded";
-        if (kind === "service") await setPayment(requestId, (cur) => ({ ...cur, status, refundedAmount: toUsd(refunded) }));
+        if (kindOf === "service") await setPayment(requestId, (cur) => ({ ...cur, status, refundedAmount: toUsd(refunded) }));
         await audit(requestId, "refund_external", { amount: toUsd(refunded), chargeId: obj.id }, now);
       }
       return "refund_recorded";
@@ -882,9 +1008,9 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
       } else {
         const row = await ensureCustomer(c, id, null);
         const pm = TEST_CARDS[b.card || "visa"];
-        if (!pm) return { error: "card: visa | auth_required | auth_on_setup | decline" };
+        if (!pm) return { error: "card: visa | auth_required | auth_on_setup | decline | insufficient_funds" };
         let si;
-        if (b.card === "auth_required") {
+        if (ATTACH_ONLY.has(b.card)) {
           // Off-session auth test: attach without a SetupIntent (setup would demand 3DS first), so the charge asks for it.
           const pmo = await stripe(c).post(`/v1/payment_methods/${pm}/attach`, { customer: row.stripeCustomerId }).catch((e) => ({ error: e.code || e.message }));
           if (pmo.error) return { error: pmo.error };
@@ -901,8 +1027,25 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     return out;
   }
 
+  /** DEV + test mode only: run the budget threshold check for a (test) month with an injected absorbed amount. */
+  async function devBudgetCheck(b, now) {
+    const c = await cfg();
+    if (env !== "dev" || !c || c.value.mode !== "test") return { error: "dev_test_mode_only" };
+    const month = /^\d{4}-\d{2}$/.test(b.month || "") ? b.month : null;
+    if (!month) return { error: "month YYYY-MM required" };
+    if (b.reset) { await ddb.send(new cmd.DeleteCommand({ TableName: T.payment, Key: { pk: "budget", sk: month } })); return { reset: month }; }
+    return holds.checkBudget(month, now, { injectAbsorbedUsd: b.absorbedUsd ?? null });
+  }
+
+  // Round 5: holds / retries / alerts (paymentsHolds.mjs) get this module's helpers.
+  holds = makeHolds({
+    ddb, T, cmd, env, log, getP, mergeP, audit, getRow, setPayment, customerRow, listCards, clonePm, actionLink, buildBill, voucherUsdOf, sendEmail, notifyCustomer,
+    pushMechanic, opsAlert, onRequestEnded, getProfile, stripe, on, cfg, loadAll, customerFailure, serviceName, finalizeSucceeded, retryChargeCore, chargeLateFee,
+  });
+
   return {
     cfg, on, customerHttp, mechanicSettings, customerGate, mechanicGate, connectRequired, chargesEnabled, previewBill, onQuoteSent, onBooked,
     decorateDetail, chargeOnComplete, lateFeeQuote, chargeLateFee, staffRefund, staffGet, webhook, devFixture, buildBill, hasCard, listCards,
+    holds, retryChargeCore, devBudgetCheck,
   };
 }

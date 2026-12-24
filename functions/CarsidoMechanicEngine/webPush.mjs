@@ -117,6 +117,10 @@ export function customerPushText(kind, p = {}) {
     no_show: ["Missed appointment", "Your mechanic couldn't find you at the appointment."],
     cancelled: ["Appointment cancelled", "Tap to see the details."],
     payment_action_required: ["Confirm your payment", "Your bank needs you to confirm a payment."],
+    // Round 5 (payments, card holds + retries): no amounts on the lock screen.
+    payment_card_problem: ["Update your card", "We couldn't place the card hold for your appointment. Tap to fix it."],
+    payment_failed: ["Payment didn't go through", "Tap to update your card or try again."],
+    cancelled_no_payment: ["Appointment cancelled", "We couldn't secure your card in time. No charge."],
     status_changed: ["Update on your service", "Tap to see what changed."],
   }[kind];
   const title = p.text?.title || t?.[0];

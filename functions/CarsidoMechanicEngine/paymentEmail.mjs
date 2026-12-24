@@ -8,6 +8,8 @@ import { FROM, SITE } from "./serviceEmail.mjs";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const money = (n) => `${n < 0 ? "-" : ""}$${Math.abs(Number(n || 0)).toFixed(2)}`;
+/** "Mon, Dec 28, 9:00 AM PT" (service runs in California today; the appointment page shows local time). */
+export const when = (isoT) => { try { return `${new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(isoT))} PT`; } catch { return isoT; } };
 
 export function paymentCopy(kind, p) {
   const car = p.vehicle ? `${p.vehicle.year} ${p.vehicle.make} ${p.vehicle.model}` : "your car";
@@ -25,6 +27,28 @@ export function paymentCopy(kind, p) {
     case "late_fee": return { subject: "Carsido late cancellation fee", heading: p.reason === "no_show" ? "Missed appointment fee" : "Late cancellation fee",
       body: `A ${money(p.amount)} fee was charged by ${biz}${p.card ? ` to your ${p.card.brand} ending ${p.card.last4}` : ""}, under the cancellation policy you agreed to when booking.`,
       cta: "See details" };
+    // Round 5: card holds + retries. The CTA always goes to the appointments page (fix card / confirm there).
+    case "hold_failed": return { subject: "Action needed: update your card for your Carsido appointment", heading: "We couldn't place the card hold",
+      body: `We tried to hold ${money(p.total)} on your card for ${p.extraWork ? "the extra work you approved on " : ""}${p.service} on ${car}${p.reason ? ` (${p.reason})` : ""}. `
+        + `Nothing was charged. Please update your card in Carsido${p.cancelAt && !p.extraWork ? `. If we still can't hold it by ${when(p.cancelAt)}, the appointment is cancelled at no cost to you` : ""}.`,
+      cta: "Update card" };
+    case "hold_action": return { subject: "Please confirm the card hold for your Carsido appointment", heading: "Your bank wants you to confirm",
+      body: `Your bank asked you to confirm a ${money(p.total)} hold for ${p.extraWork ? "the extra work you approved on " : ""}${p.service} on ${car}. Nothing is charged until the work is done. `
+        + `Open your appointment in Carsido and tap "Confirm"${p.cancelAt && !p.extraWork ? `, by ${when(p.cancelAt)} to keep your appointment` : ""}.`,
+      cta: "Confirm" };
+    case "payment_retry": return { subject: p.lateFee ? "Your Carsido fee payment didn't go through" : "Your Carsido payment didn't go through", heading: "Payment didn't go through",
+      body: `We couldn't charge ${money(p.total)} ${p.lateFee ? "for the cancellation fee" : `for ${p.service} on ${car}`}${p.reason ? ` (${p.reason})` : ""}. `
+        + `We'll try again ${p.nextAt ? `on ${when(p.nextAt)}` : "soon"} with your default card. You can update your card and tap "Try again" in Carsido any time.`,
+      cta: "Update card" };
+    case "payment_failed_final": return { subject: "We couldn't collect your Carsido payment", heading: "Payment still didn't go through",
+      body: `We tried several times but couldn't charge ${money(p.total)} ${p.lateFee ? "for the cancellation fee" : `for ${p.service} on ${car}`}${p.reason ? ` (${p.reason})` : ""}. `
+        + `Please update your card and tap "Try again" in Carsido. Our support team will also reach out.`, cta: "Update card" };
+    case "cancelled_no_hold": return { subject: "Your Carsido appointment was cancelled", heading: "Appointment cancelled, no charge",
+      body: `We couldn't place a hold on your card for ${p.service} on ${car} in time, so the appointment was cancelled. You weren't charged and this doesn't count against you. `
+        + `You can book again any time after updating your card.`, cta: "Book again" };
+    case "mechanic_cancelled_no_hold": return { subject: "Carsido job cancelled: payment not secured", heading: "Job cancelled",
+      body: `The ${p.service} job${p.startAt ? ` on ${when(p.startAt)}` : ""} was cancelled because the customer's card couldn't be held in time. It's off your schedule; nothing counts against you.`,
+      cta: "Open Carsido Mechanic" };
     case "refund": return { subject: "Your Carsido refund", heading: "Refund on its way",
       body: `${money(p.amount)} is being refunded${p.card ? ` to your ${p.card.brand} ending ${p.card.last4}` : ""}. It usually shows up in 5-10 business days.`,
       cta: "See your appointment" };
@@ -35,7 +59,7 @@ export function paymentCopy(kind, p) {
 export function renderPaymentEmail(kind, p, env) {
   const c = paymentCopy(kind, p);
   if (!c) return null;
-  const url = `${SITE[env] || SITE.dev}/dashboard/service/appointments`;
+  const url = kind.startsWith("mechanic_") ? `${SITE[env] || SITE.dev}/mechanics` : `${SITE[env] || SITE.dev}/dashboard/service/appointments`;
   const rows = (c.lines || []).map((l) => `<tr><td style="padding:4px 0;color:#333">${esc(l.label)}${l.coveredByCarsido ? " <span style=\"color:#0a7\">(Carsido covers this)</span>" : ""}</td><td align="right" style="padding:4px 0;color:#333">${l.coveredByCarsido ? `<s>${money(l.amount)}</s>` : money(l.amount)}</td></tr>`).join("");
   const table = rows ? `<tr><td style="padding:16px 32px 0"><table width="100%" cellpadding="0" cellspacing="0" style="font-size:14px">${rows}<tr><td style="padding:8px 0;font-weight:700;border-top:1px solid #eee">Total</td><td align="right" style="padding:8px 0;font-weight:700;border-top:1px solid #eee">${money(p.total)}</td></tr></table></td></tr>` : "";
   const html = `<!DOCTYPE html><html lang="en"><body style="margin:0;padding:0;background:#f5f5f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111">

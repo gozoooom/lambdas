@@ -77,6 +77,10 @@ def at_local(days, hhmm):
     d = (dt.datetime.now(LA) + dt.timedelta(days=days)).date()
     h, m = map(int, hhmm.split(":"))
     return dt.datetime(d.year, d.month, d.day, h, m, tzinfo=LA).astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+def weekday_in(min_days, max_days=5):
+    for k in range(min_days, max_days + 1):
+        if (dt.datetime.now(LA) + dt.timedelta(days=k)).weekday() < 5: return k
+    return min_days
 def in_hours(h, minutes=0):
     t = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=h, minutes=minutes)
     t = t.replace(minute=(t.minute // 15) * 15, second=0, microsecond=0)
@@ -475,14 +479,16 @@ try:
     ok("hold events subscribed + delivered (payment_intent.amount_capturable_updated / canceled)",
        any(x.get("type") in ("payment_intent.amount_capturable_updated", "payment_intent.canceled") for x in wh), sorted({x.get("type") for x in wh}))
 
+    DE = weekday_in(3); DG = weekday_in(6, 10)
     # ── 9. insufficient funds (4000 0000 0000 9995) -> auth_failed -> card update -> hold ──
     EEMAIL, ETOK = make_customer("e", "Emery"); E = sub_of(ETOK)
     invoke({"action": "payments-dev-fixture", "customerUserId": E, "card": "insufficient_funds"})
     created["stripeCustomers"].add(tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{E}", "sk": "stripe"})["Item"]["stripeCustomerId"])
     pin_classes()
     s, r = svc(ETOK, action="submit", idempotencyKey=f"e2e-{TS}-inst-e", draft=draft(vehicle={"year": 2015, "make": "Kia", "model": "Soul"},
-               windowStart=at_local(3, "08:00"), windowEnd=at_local(3, "12:00"), useVoucher=False))
+               windowStart=at_local(DE, "08:00"), windowEnd=at_local(DE, "12:00"), useVoucher=False))
     RID5 = r.get("requestId"); created["requests"].add(RID5)
+    ok("E submits (card on file, insufficient funds)", s == 201 and RID5, (s, r))
     s, r = mjobs(action="accept-offer", requestId=RID5); J5 = (r.get("job") or {}).get("jobId"); created["jobs"].add(J5)
     s, d = detail(ETOK, RID5); p5 = d["request"].get("payment", {})
     ok("insufficient funds at booking -> payment.status auth_failed ('insufficient funds'), hold failed with a cancelAt 12 h before the start",
@@ -501,8 +507,9 @@ try:
     created["stripeCustomers"].add(tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{F}", "sk": "stripe"})["Item"]["stripeCustomerId"])
     pin_classes()
     s, r = svc(FTOK, action="submit", idempotencyKey=f"e2e-{TS}-inst-f", draft=draft(vehicle={"year": 2014, "make": "Subaru", "model": "Outback"},
-               windowStart=at_local(3, "12:30"), windowEnd=at_local(3, "16:30"), useVoucher=False))
+               windowStart=at_local(DE, "12:30"), windowEnd=at_local(DE, "16:30"), useVoucher=False))
     RID6 = r.get("requestId"); created["requests"].add(RID6)
+    ok("F submits", s == 201 and RID6, (s, r))
     s, r = mjobs(action="accept-offer", requestId=RID6); J6 = (r.get("job") or {}).get("jobId"); created["jobs"].add(J6)
     cancel_at = pre_of(RID6).get("cancelAt")
     start6 = tbl("CarsidoMechanicJob").get_item(Key={"jobId": J6})["Item"]["startAt"]
@@ -527,8 +534,9 @@ try:
     created["stripeCustomers"].add(tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{G}", "sk": "stripe"})["Item"]["stripeCustomerId"])
     pin_classes()
     s, r = svc(GTOK, action="submit", idempotencyKey=f"e2e-{TS}-inst-g", draft=draft(vehicle={"year": 2020, "make": "Tesla", "model": "Model 3"},
-               windowStart=at_local(7, "08:00"), windowEnd=at_local(7, "12:00"), useVoucher=False))
+               windowStart=at_local(DG, "08:00"), windowEnd=at_local(DG, "12:00"), useVoucher=False))
     RID7 = r.get("requestId"); created["requests"].add(RID7)
+    ok("G submits (visit a week out)", s == 201 and RID7, (s, r))
     s, r = mjobs(action="accept-offer", requestId=RID7); J7 = (r.get("job") or {}).get("jobId"); created["jobs"].add(J7)
     start7 = tbl("CarsidoMechanicJob").get_item(Key={"jobId": J7})["Item"]["startAt"]
     s, d = detail(GTOK, RID7); h7 = d["request"]["payment"].get("hold") or {}

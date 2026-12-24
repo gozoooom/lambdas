@@ -911,8 +911,10 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
         if (cur?.status === "requires_action" && (code === "authentication_required" || (cur.paymentIntentId && cur.paymentIntentId !== obj.id))) return "awaiting_action";
         const live = await stripe(c).get(`/v1/payment_intents/${obj.id}`, {}, { account: evt.account }).catch(() => null);
         if (live && !["requires_payment_method", "canceled"].includes(live.status)) return "stale_event";
-        if (kind === "service") await setPayment(requestId, (cur) => (cur.status === "charged" ? cur : { ...cur, status: "failed", failureCode: code, failureMessage: customerFailure({ code }), failedAt: iso(now) }));
-        else await setPayment(requestId, (cur) => ({ ...cur, lateFee: { ...(cur.lateFee || {}), status: cur.lateFee?.status === "charged" ? "charged" : "failed", failureCode: code } }));
+        // Round 5: the inline path may already have moved it to failed_final (last automatic retry): keep that.
+        const keep = (st) => st === "charged" || st === "failed_final";
+        if (kind === "service") await setPayment(requestId, (cur) => (keep(cur.status) ? cur : { ...cur, status: "failed", failureCode: code, failureMessage: customerFailure({ code }), failedAt: iso(now) }));
+        else await setPayment(requestId, (cur) => ({ ...cur, lateFee: { ...(cur.lateFee || {}), status: keep(cur.lateFee?.status) ? cur.lateFee.status : "failed", failureCode: code } }));
         await ddb.send(new UpdateCommand({ TableName: T.payment, Key: { pk: `req#${requestId}`, sk: kind === "service" ? "charge" : "latefee" }, UpdateExpression: "SET #s = :f",
           ConditionExpression: "#s <> :c", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":f": "failed_retryable", ":c": "charged" } })).catch(() => {});
         return "failed";

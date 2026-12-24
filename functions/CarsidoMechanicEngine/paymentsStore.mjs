@@ -135,7 +135,7 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
         metadata: { carsidoUserId: caller.userId, env } });
       return { http: 200, clientSecret: si.client_secret, setupIntentId: si.id, publishableKey: c.value.publishableKey || null };
     }
-    if (action === "cards") { const r = await listCards(c, caller.userId); return { http: 200, cards: r.cards, defaultPaymentMethodId: r.defaultId }; }
+    if (action === "cards") { const r = await listCards(c, caller.userId); return { http: 200, cards: r.cards, defaultPaymentMethodId: r.defaultId, publishableKey: c.value.publishableKey || null }; }
     if (action === "set-default") {
       const o = await ownedPm(c, caller.userId, str(b.paymentMethodId, 80));
       if (!o) return err(404, "card_not_found");
@@ -381,7 +381,7 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     try {
       const pi = await stripe(c).post(`/v1/payment_intents/${piId}/confirm`, { payment_method: clonedPmId, return_url: returnUrl(requestId) }, { account: acctId });
       return { pi, url: pi.next_action?.redirect_to_url?.url || null };
-    } catch (e) { return { error: e }; }
+    } catch (e) { log.warn("payments action link", e.code || e.message); return { error: e }; }
   }
 
   /**
@@ -404,8 +404,10 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
       if (e.name !== "StripeError" || !e.paymentIntent) throw e;
       pi = e.paymentIntent;
       if (e.code === "authentication_required" || e.declineCode === "authentication_required") {
-        const a = await actionLink(c, acctId, pi.id, cloned.id, requestId);
-        return { status: "requires_action", pi: a.pi || pi, actionUrl: a.url, card: cards.defaultCard, clonedPm: cloned.id };
+        // A failed clone (not attached to a customer on the connected account) can't be reused: clone again.
+        const again = await clonePm(c, acctId, cust.stripeCustomerId, cards.defaultId, requestId, `${kind}-action-${attempt}`);
+        const a = await actionLink(c, acctId, pi.id, again.id, requestId);
+        return { status: "requires_action", pi: a.pi || pi, actionUrl: a.url, card: cards.defaultCard, clonedPm: again.id };
       }
       return { status: "failed", pi, card: cards.defaultCard, failure: { code: e.declineCode || e.code || "card_error", message: e.message } };
     }
@@ -588,8 +590,9 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
     let r;
     if (x.pi) r = { status: piStatus(x.pi), pi: x.pi, card: cards.defaultCard, clonedPm: cloned.id };
     else if (x.error?.code === "authentication_required" || x.error?.declineCode === "authentication_required") {
-      const a = await actionLink(c, claim.connectedAccountId, claim.paymentIntentId, cloned.id, requestId);
-      r = { status: "requires_action", pi: a.pi || x.error.paymentIntent, actionUrl: a.url, card: cards.defaultCard, clonedPm: cloned.id };
+      const again = await clonePm(c, claim.connectedAccountId, cust.stripeCustomerId, cards.defaultId, requestId, `retry-action${Date.now()}`);
+      const a = await actionLink(c, claim.connectedAccountId, claim.paymentIntentId, again.id, requestId);
+      r = { status: "requires_action", pi: a.pi || x.error.paymentIntent, actionUrl: a.url, card: cards.defaultCard, clonedPm: again.id };
     } else r = { status: "failed", pi: x.error?.paymentIntent, card: cards.defaultCard, failure: { code: x.error?.declineCode || x.error?.code || "card_error", message: x.error?.message } };
     if (r.status === "requires_action" && r.pi && !r.actionUrl) {
       const a = await actionLink(c, claim.connectedAccountId, claim.paymentIntentId, cloned.id, requestId);
@@ -788,6 +791,12 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
         if (done) return "already_charged";
         const f = obj.last_payment_error || {};
         const code = f.decline_code || f.code || "card_error";
+        // An off-session "authentication_required" is turned into requires_action by the inline path (hosted 3-D Secure
+        // link); this event can arrive after that. Never let it overwrite requires_action / a newer attempt.
+        const cur = kind === "service" ? row?.payment : row?.payment?.lateFee;
+        if (cur?.status === "requires_action" && (code === "authentication_required" || (cur.paymentIntentId && cur.paymentIntentId !== obj.id))) return "awaiting_action";
+        const live = await stripe(c).get(`/v1/payment_intents/${obj.id}`, {}, { account: evt.account }).catch(() => null);
+        if (live && !["requires_payment_method", "canceled"].includes(live.status)) return "stale_event";
         if (kind === "service") await setPayment(requestId, (cur) => (cur.status === "charged" ? cur : { ...cur, status: "failed", failureCode: code, failureMessage: customerFailure({ code }), failedAt: iso(now) }));
         else await setPayment(requestId, (cur) => ({ ...cur, lateFee: { ...(cur.lateFee || {}), status: cur.lateFee?.status === "charged" ? "charged" : "failed", failureCode: code } }));
         await ddb.send(new UpdateCommand({ TableName: T.payment, Key: { pk: `req#${requestId}`, sk: kind === "service" ? "charge" : "latefee" }, UpdateExpression: "SET #s = :f",

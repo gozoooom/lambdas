@@ -24,6 +24,12 @@
  *        | kyc-start | kyc-upload {verificationId, type: DL_FRONT|DL_BACK|SELFIE, contentType, dataBase64}
  *        | kyc-liveness {verificationId} -> {livenessSessionId, region} | kyc-run {verificationId} | kyc-skip
  *        | photo-use-verification {accept} | photo-upload-url {contentType} | photo-submit {fileKey, source}
+ *   GET  /ServiceCoverage?zip=94107          PUBLIC. Is the CONSUMER mobile-mechanic service available at
+ *                                            this ZIP? {zip,state,available,regionId,regionName} | reason
+ *                                            unknown_zip | not_launched | not_in_area. No zip -> {launched}.
+ *                                            Never the region list. (coverage.mjs; config key serviceCoverage)
+ *   POST /ServiceCoverage {zip, email, consentVersion?}  PUBLIC. "Notify me" opt-in, idempotent,
+ *                                            <= 5 new sign-ups per email per day. -> {ok:true}
  *   GET  /MechanicCalendar?m=&t=             PUBLIC, token-checked. The mechanic's Carsido jobs as an
  *                                            iCal feed their own calendar app subscribes to.
  *   GET  /MechanicJobs?masterMechanicId=&from=&to=   COGNITO. My open offers + my jobs.
@@ -48,6 +54,10 @@
  *   {action:"staff-flag-complaint", mechanicUserId, kind: safety|fraud|quality|conduct, by, note?, jobId?}
  *   {action:"staff-clear-complaint", mechanicUserId, complaintId, by}
  *   {action:"onboarding-view", mechanicUserId} | {action:"sweep-onboarding"}   EventBridge, daily
+ *   SERVICE COVERAGE (staff, via ZoooomInternalServiceCoverage):
+ *   {action:"coverage-get", states?} -> {value, version, changedAt, changedBy, counties, waitlist}
+ *   {action:"coverage-put", value, expectVersion, changedBy, note} -> {version} | invalid_config | version_conflict
+ *   {action:"coverage-check", zip} | {action:"coverage-history", limit?} | {action:"coverage-waitlist-counts"}
  *
  * WHO IS A MECHANIC. A mobile mechanic is a PERSON who drives to the customer, so the
  * profile is keyed on the Cognito sub (mechanicUserId), with masterMechanicId (the
@@ -81,6 +91,7 @@ import { deriveStats, ratingView } from "./ratings.mjs";
 import { validateBookingRequest } from "./jobs.mjs";
 import { makeOnboarding } from "./onboardingStore.mjs";
 import { makeIdentity } from "./identity.mjs";
+import { checkZip, launched, lookupZip, regionFor, stampCoverage, summarize, waitlistCounts, waitlistInput, countiesFor, ZIP } from "./coverage.mjs";
 import { county as countyRow, countiesInState, defaultRate, servicePrice, compareToLocal, countyData } from "./pricing.mjs";
 
 const REGION = process.env.AWS_REGION || "us-west-2";
@@ -100,6 +111,7 @@ const tables = (context) => {
     calendar: `CarsidoMechanicCalendar${s}`,
     env: envFromContext(context),
     userShop: `ZoooomMechanicUserShop${s}`,
+    waitlist: `CarsidoServiceWaitlist${s}`,
   };
 };
 
@@ -305,6 +317,124 @@ async function publicPlans(T, now) {
     activationOffer: await onboardingFor(T).publicOffer(now),
     config: { plans: plans.version, customerFees: customerFees.version, services: services.version, ratings: ratings.version },
   }, { "Cache-Control": "public, max-age=60" });
+}
+
+// ── service coverage (consumer side; coverage.mjs holds the rules) ──────────
+const COVERAGE_KEY = "serviceCoverage";
+const WAITLIST_PER_EMAIL_PER_DAY = 5;
+
+async function publicCoverage(event, T, now) {
+  if (event.httpMethod === "GET") {
+    const zip = str(event.queryStringParameters?.zip, 10);
+    const { value } = await loadConfig(ddb, T.config, COVERAGE_KEY);
+    const cache = { "Cache-Control": "public, max-age=60" };
+    if (!zip) return reply(200, { launched: launched(value) }, cache);
+    if (!ZIP.test(zip)) return reply(400, { error: "zip must be 5 digits" });
+    return reply(200, checkZip(value, zip), cache);
+  }
+  if (event.httpMethod !== "POST") return reply(405, { error: "method_not_allowed" });
+  const input = waitlistInput(JSON.parse(event.body || "{}"));
+  if (input.error) return reply(400, { error: input.error });
+  const loc = lookupZip(input.zip);
+  if (!loc) return reply(400, { error: "unknown_zip" });
+  const r = await joinWaitlist(T, input, loc, now);
+  return r.http ? reply(r.http, { error: r.error }) : reply(200, { ok: true });
+}
+
+/**
+ * One row per (zip, email). Re-sending is a no-op. A per-email day counter (same table,
+ * pk "rate#<email>", TTL'd) caps NEW sign-ups at 5 a day so the form cannot be used to
+ * stuff the list. The email is never logged.
+ */
+async function joinWaitlist(T, { zip, email, consentVersion }, loc, now) {
+  const existing = await ddb.send(new GetCommand({ TableName: T.waitlist, Key: { zip, email } }));
+  if (existing.Item) return { ok: true, already: true };
+  const day = new Date(now).toISOString().slice(0, 10);
+  try {
+    await ddb.send(new UpdateCommand({
+      TableName: T.waitlist, Key: { zip: `rate#${email}`, email: day },
+      UpdateExpression: "ADD n :one SET expiresAt = if_not_exists(expiresAt, :ttl)",
+      ConditionExpression: "attribute_not_exists(n) OR n < :max",
+      ExpressionAttributeValues: { ":one": 1, ":max": WAITLIST_PER_EMAIL_PER_DAY, ":ttl": Math.floor(now / 1000) + 2 * 86400 },
+    }));
+  } catch (e) {
+    if (e.name === "ConditionalCheckFailedException") return { http: 429, error: "too_many_signups_today" };
+    throw e;
+  }
+  let regionId = null;
+  try { regionId = regionFor((await loadConfig(ddb, T.config, COVERAGE_KEY)).value, loc)?.id || null; } catch { /* config missing: still keep the opt-in */ }
+  try {
+    await ddb.send(new PutCommand({
+      TableName: T.waitlist,
+      Item: { zip, email, createdAt: new Date(now).toISOString(), state: loc.state, regionId, consentVersion, source: "web" },
+      ConditionExpression: "attribute_not_exists(email)",
+    }));
+  } catch (e) { if (e.name !== "ConditionalCheckFailedException") throw e; }
+  return { ok: true };
+}
+
+async function waitlistRows(T) {
+  const rows = [];
+  let ExclusiveStartKey;
+  do {
+    const r = await ddb.send(new ScanCommand({ TableName: T.waitlist, ProjectionExpression: "zip", ExclusiveStartKey }));
+    rows.push(...(r.Items || []).filter((i) => !String(i.zip).startsWith("rate#")));
+    ExclusiveStartKey = r.LastEvaluatedKey;
+  } while (ExclusiveStartKey);
+  return rows;
+}
+
+async function coverageDirect(event, T, now) {
+  switch (event.action) {
+    case "coverage-check": {
+      const zip = str(event.zip, 10);
+      if (!zip || !ZIP.test(zip)) return { error: "zip must be 5 digits" };
+      return checkZip((await loadConfig(ddb, T.config, COVERAGE_KEY, { fresh: true })).value, zip);
+    }
+    case "coverage-waitlist-counts":
+      return waitlistCounts((await loadConfig(ddb, T.config, COVERAGE_KEY, { fresh: true })).value, await waitlistRows(T));
+    case "coverage-get": {
+      const cur = await loadConfig(ddb, T.config, COVERAGE_KEY, { fresh: true });
+      const row = await getConfigVersion(ddb, T.config, COVERAGE_KEY, cur.version);
+      const split = new Set(cur.value.regions.filter((r) => r.type === "metro").map((r) => r.state));
+      for (const s of Array.isArray(event.states) ? event.states : []) if (/^[A-Z]{2}$/.test(s)) split.add(s);
+      return {
+        value: cur.value, version: cur.version, changedAt: cur.changedAt, changedBy: row?.changedBy || null,
+        counties: countiesFor([...split], countyData().counties),
+        waitlist: waitlistCounts(cur.value, await waitlistRows(T)),
+      };
+    }
+    case "coverage-put": {
+      const changedBy = str(event.changedBy, 120);
+      if (!changedBy) return { error: "changedBy required" };
+      if (!Number.isInteger(event.expectVersion)) return { error: "expectVersion required" };
+      const details = validateConfig(COVERAGE_KEY, event.value);
+      if (details.length) return { error: "invalid_config", details };
+      let prev = null;
+      try { prev = (await loadConfig(ddb, T.config, COVERAGE_KEY, { fresh: true })).value; } catch (e) { if (e.code !== "config_missing") throw e; }
+      const value = stampCoverage(event.value, prev, changedBy, new Date(now).toISOString());
+      try {
+        const r = await putConfig(ddb, T.config, COVERAGE_KEY, value, { changedBy, note: str(event.note, 300), expectVersion: event.expectVersion });
+        return { version: r.version };
+      } catch (e) {
+        if (e.code === "version_conflict") return { error: "version_conflict", message: e.message };
+        if (e.name === "ConditionalCheckFailedException") return { error: "version_conflict", message: "someone saved at the same moment" };
+        throw e;
+      }
+    }
+    case "coverage-history": {
+      const limit = Math.min(Math.max(parseInt(event.limit, 10) || 20, 1), 100);
+      const r = await ddb.send(new QueryCommand({ TableName: T.config, KeyConditionExpression: "configKey = :k",
+        ExpressionAttributeValues: { ":k": COVERAGE_KEY }, ScanIndexForward: false, Limit: limit + 1 }));
+      const rows = r.Items || [];
+      return { history: rows.slice(0, limit).map((row, i) => ({
+        version: row.version, changedAt: row.changedAt, changedBy: row.changedBy || null, note: row.note || null,
+        summary: summarize(row.value, rows[i + 1]?.value || null),
+      })) };
+    }
+    default:
+      return { error: "unknown_action" };
+  }
 }
 
 // ── local-average pricing (mechanic only: the % vs local is never shown to customers) ──
@@ -758,6 +888,8 @@ async function direct(event, T, now, context) {
     }
     case "sweep-onboarding":
       return onboardingFor(T).sweep(now);
+    case "coverage-get": case "coverage-put": case "coverage-check": case "coverage-history": case "coverage-waitlist-counts":
+      return coverageDirect(event, T, now);
     default:
       return { error: "unknown_action" };
   }
@@ -771,6 +903,7 @@ export const handler = async (event, context) => {
     if (event.httpMethod === "OPTIONS") return reply(200, {});
     const path = event.resource || event.path || "";
     if (path.endsWith("/MechanicPlans") && event.httpMethod === "GET") return await publicPlans(T, now);
+    if (path.endsWith("/ServiceCoverage")) return await publicCoverage(event, T, now);
     if (path.endsWith("/MechanicCalendar") && event.httpMethod === "GET") return await calendarFeed(event, T, now);
     if (path.endsWith("/MechanicSettings")) return await settings(event, context, T, now);
     if (path.endsWith("/MechanicJobs")) return await mechanicJobs(event, context, T, now);

@@ -1079,3 +1079,118 @@ test("profile photo: must be one face, match the verified ID, no sunglasses", ()
   assert.equal(photoDecision({ faces: 1, similarity: 99, sunglasses: true }, cfg).reason, "sunglasses");
   assert.equal(photoDecision({ faces: 1, similarity: 99, moderationLabels: ["x"] }, cfg).status, "rejected");
 });
+
+// ── service coverage (coverage.mjs) ─────────────────────────────────────────
+import { validateCoverage, checkZip, regionFor, lookupZip, launched, stampCoverage, summarize, waitlistCounts, waitlistInput, countiesFor, zipData } from "./coverage.mjs";
+const COV = () => structuredClone(DEFAULT_CONFIG.serviceCoverage);
+const on = (cfg, ...ids) => { cfg.consumerEnabled = true; for (const r of cfg.regions) if (ids.includes(r.id)) r.enabled = true; return cfg; };
+const ZD = { "94107": ["06075", 37.76, -122.4], "90012": ["06037", 34.066, -118.239], "93721": ["06019", 36.733, -119.784],
+  "89101": ["32003", 36.173, -115.122], "00601": ["72001", 18.18, -66.75] };
+
+test("coverage: defaults are valid and all OFF", () => {
+  const c = COV();
+  assert.deepEqual(validateCoverage(c), []);
+  assert.equal(c.consumerEnabled, false);
+  assert.ok(c.regions.every((r) => r.enabled === false));
+  assert.equal(new Set(c.regions.map((r) => r.state)).size, 51); // 50 states + DC
+  assert.equal(launched(c), false);
+});
+test("coverage: master off says not_launched even where a region is on", () => {
+  const c = on(COV(), "ca-bay-area"); c.consumerEnabled = false;
+  assert.deepEqual(checkZip(c, "94107", ZD), { zip: "94107", available: false, reason: "not_launched" });
+  assert.equal(launched(c), false);
+});
+test("coverage: whole-state region", () => {
+  const c = on(COV(), "nv");
+  assert.deepEqual(checkZip(c, "89101", ZD), { zip: "89101", state: "NV", available: true, regionId: "nv", regionName: "Nevada" });
+  c.regions.find((r) => r.id === "nv").enabled = false;
+  assert.deepEqual(checkZip(c, "89101", ZD), { zip: "89101", state: "NV", available: false, reason: "not_in_area", regionId: "nv", regionName: "Nevada" });
+});
+test("coverage: metro hit, other metro not in area, rest region", () => {
+  const c = on(COV(), "ca-bay-area");
+  assert.equal(checkZip(c, "94107", ZD).available, true);
+  assert.equal(checkZip(c, "94107", ZD).regionId, "ca-bay-area");
+  const la = checkZip(c, "90012", ZD);
+  assert.equal(la.reason, "not_in_area"); assert.equal(la.regionId, "ca-la-oc");
+  const fresno = checkZip(c, "93721", ZD);
+  assert.equal(fresno.regionId, "ca-rest"); assert.equal(fresno.available, false);
+  assert.equal(checkZip(on(c, "ca-rest"), "93721", ZD).available, true);
+  assert.equal(launched(c), true);
+});
+test("coverage: unknown and malformed ZIPs; territories are never in an area", () => {
+  assert.deepEqual(checkZip(on(COV(), "nv"), "00000", ZD), { zip: "00000", available: false, reason: "unknown_zip" });
+  assert.equal(checkZip(COV(), "00000", ZD).reason, "unknown_zip"); // before launch too
+  assert.equal(checkZip(on(COV()), "9410", ZD).reason, "unknown_zip");
+  assert.equal(lookupZip("abcde", ZD), null);
+  assert.deepEqual(checkZip(on(COV()), "00601", ZD), { zip: "00601", state: "PR", available: false, reason: "not_in_area" });
+});
+test("coverage: a ZIP that spans counties uses its primary county (real data)", () => {
+  const z = zipData();
+  assert.ok(Object.keys(z).length > 33000);
+  assert.equal(lookupZip("94107").county, "06075");
+  // 94014 (Daly City) straddles San Mateo + San Francisco: most of its land is in San Mateo.
+  assert.equal(lookupZip("94014").county, "06081");
+  assert.equal(regionFor(COV(), lookupZip("94014")).id, "ca-bay-area");
+  assert.equal(regionFor(COV(), lookupZip("95814")).id, "ca-sacramento");
+  assert.equal(regionFor(COV(), lookupZip("92101")).id, "ca-san-diego");
+  assert.equal(regionFor(COV(), lookupZip("10001")).id, "ny-nyc");
+});
+test("coverage validation: a county in two metros", () => {
+  const c = COV();
+  c.regions.find((r) => r.id === "ca-la-oc").counties.push("06075");
+  assert.ok(validateCoverage(c).some((m) => m.includes("06075") && m.includes("two metros")));
+});
+test("coverage validation: a state split AND whole-state at once", () => {
+  const c = COV();
+  c.regions.push({ id: "ca", state: "CA", type: "state", name: "California", enabled: false });
+  assert.ok(validateCoverage(c).some((m) => m.startsWith("CA:") && m.includes("pick one")));
+});
+test("coverage validation: metros without a rest region", () => {
+  const c = COV();
+  c.regions = c.regions.filter((r) => r.id !== "tx-rest");
+  assert.ok(validateCoverage(c).some((m) => m.startsWith("TX:") && m.includes("exactly one rest")));
+  const d = COV(); d.regions.push({ id: "tx-rest-2", state: "TX", type: "rest", name: "More Texas", enabled: false });
+  assert.ok(validateCoverage(d).some((m) => m.startsWith("TX:")));
+});
+test("coverage validation: bad state, ids, types, counties", () => {
+  const bad = (mut) => { const c = COV(); mut(c); return validateCoverage(c); };
+  assert.ok(bad((c) => c.regions.push({ id: "pr", state: "PR", type: "state", name: "Puerto Rico", enabled: false })).some((m) => m.includes("USPS")));
+  assert.ok(bad((c) => c.regions.push({ id: "xx", state: "ca", type: "state", name: "x", enabled: false })).some((m) => m.includes("USPS")));
+  assert.ok(bad((c) => { c.regions[0].id = "Bad Id"; }).some((m) => m.includes("slug")));
+  assert.ok(bad((c) => { c.regions[1].id = c.regions[0].id; }).some((m) => m.includes("duplicate")));
+  assert.ok(bad((c) => { c.regions[0].type = "city"; }).some((m) => m.includes("type")));
+  assert.ok(bad((c) => { c.regions[0].enabled = "yes"; }).some((m) => m.includes("enabled")));
+  assert.ok(bad((c) => { c.consumerEnabled = 1; }).some((m) => m.includes("consumerEnabled")));
+  assert.ok(bad((c) => { c.regions.find((r) => r.id === "ca-bay-area").counties.push("32003"); }).some((m) => m.includes("not in CA")));
+  assert.ok(bad((c) => { c.regions.find((r) => r.id === "ca-bay-area").counties = []; }).length > 0);
+  assert.ok(bad((c) => c.regions.push({ id: "nv-rest", state: "NV", type: "rest", name: "x", enabled: false })).length > 0);
+  assert.deepEqual(validateConfig("serviceCoverage", null), ["value must be an object"]);
+});
+test("coverage: enabledAt/By stamped by the server, kept while on, dropped when off", () => {
+  const prev = COV();
+  const next = on(COV(), "nv");
+  next.regions.find((r) => r.id === "nv").enabledBy = "staff:forged";
+  const a = stampCoverage(next, prev, "staff:a@b.c", "2027-01-01T00:00:00Z");
+  const nv = a.regions.find((r) => r.id === "nv");
+  assert.equal(nv.enabledBy, "staff:a@b.c"); assert.equal(nv.enabledAt, "2027-01-01T00:00:00Z");
+  const b = stampCoverage(on(COV(), "nv"), a, "staff:other@b.c", "2027-02-01T00:00:00Z");
+  assert.equal(b.regions.find((r) => r.id === "nv").enabledAt, "2027-01-01T00:00:00Z");
+  const c = stampCoverage(COV(), b, "staff:x", "2027-03-01T00:00:00Z");
+  assert.equal(c.regions.find((r) => r.id === "nv").enabledAt, undefined);
+  assert.deepEqual(validateCoverage(a), []);
+});
+test("coverage: history summary + waitlist counts follow the current regions", () => {
+  const s = summarize(on(COV(), "ca-bay-area"), COV());
+  assert.match(s, /consumer ON/); assert.match(s, /master switched ON/); assert.match(s, /on: Bay Area/);
+  assert.match(summarize(COV(), null), /first version/);
+  const rows = [{ zip: "94107" }, { zip: "94107" }, { zip: "89101" }, { zip: "00000" }];
+  assert.deepEqual(waitlistCounts(COV(), rows, ZD), { "ca-bay-area": 2, nv: 1, none: 1 });
+});
+test("coverage: waitlist input + staff county picker", () => {
+  assert.deepEqual(waitlistInput({ zip: "94107", email: " A@B.co " }), { zip: "94107", email: "a@b.co", consentVersion: "notify-v1" });
+  assert.ok(waitlistInput({ zip: "9410", email: "a@b.co" }).error);
+  assert.ok(waitlistInput({ zip: "94107", email: "nope" }).error);
+  const cs = countiesFor(["CA"], countyData().counties);
+  assert.deepEqual(cs["06075"], ["CA", "San Francisco County", "41860"]);
+  assert.ok(Object.values(cs).every((r) => r[0] === "CA"));
+});

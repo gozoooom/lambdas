@@ -15,6 +15,8 @@
 #       customerFees (card/booking fees, what Carsido absorbs and when)
 #       engine (margins, live-map lead, confirm timeout, ranking order)
 #       services (catalog: capability each service needs, verified?, typical minutes)
+#       serviceCoverage (where CUSTOMERS see mobile-mechanic service; staff normally use the
+#         internal tool /service-coverage, see lib/wire-internal-service-coverage.sh)
 #
 # `put` is optimistic: it sends the version you pulled, and fails with
 # version_conflict if someone else published in between. Pull again and redo.

@@ -9,6 +9,7 @@
 #   DynamoDB   CarsidoMechanic*_{env} (+ indexes), ZoooomMechanicUserShop_{env} (read),
 #              ZoooomMechanicReward_{env} (reward rows, incl. transactions),
 #              KycSession_{env} (GetItem: the liveness session id)
+#              CarsidoServiceWaitlist_{env} (consumer "notify me" opt-ins: Get/Put/Update/Scan only)
 #   S3         carsido-mechanic-credentials-{env}-754623618539/{cred,photo}/*
 #   KMS        the calendar token keys alias/carsido-mechanic-calendar-{env}
 #   Lambda     invoke ZoooomKycStart/Upload/Run (the shared KYC engine)
@@ -38,6 +39,7 @@ POLICY=$(cat <<JSON
   "Resource":["${T}/CarsidoMechanic*","${T}/CarsidoMechanic*/index/*","${T}/ZoooomMechanicReward_*","${T}/ZoooomMechanicReward_*/index/*"]},
  {"Sid":"ShopMembership","Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:Query"],"Resource":["${T}/ZoooomMechanicUserShop_*","${T}/ZoooomMechanicUserShop_*/index/*"]},
  {"Sid":"KycSessionRead","Effect":"Allow","Action":"dynamodb:GetItem","Resource":"${T}/KycSession_*"},
+ {"Sid":"ServiceWaitlist","Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:PutItem","dynamodb:UpdateItem","dynamodb:Scan"],"Resource":"${T}/CarsidoServiceWaitlist_*"},
  {"Sid":"CredentialFiles","Effect":"Allow","Action":["s3:PutObject","s3:GetObject","s3:DeleteObject"],
   "Resource":["arn:aws:s3:::carsido-mechanic-credentials-*-${ACCT}/cred/*","arn:aws:s3:::carsido-mechanic-credentials-*-${ACCT}/photo/*"]},
  {"Sid":"CalendarTokenKeys","Effect":"Allow","Action":["kms:Encrypt","kms:Decrypt"],"Resource":[${KMS_KEYS}]},

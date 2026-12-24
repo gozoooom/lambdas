@@ -1,0 +1,7 @@
+{
+  "name": "zoooom-internal-service-coverage",
+  "version": "1.0.0",
+  "description": "Staff side of consumer service coverage: forwards coverage reads/saves to CarsidoMechanicEngine with the verified staff identity",
+  "type": "module",
+  "main": "index.mjs"
+}

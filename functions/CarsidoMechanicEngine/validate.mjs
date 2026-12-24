@@ -1,4 +1,5 @@
 /** Config validation: pure, no SDK, so it is unit-tested. */
+import { validateCoverage } from "./coverage.mjs";
 // ── validation: a typo in a price must be refused, not published ─────────────
 const RANK_KEYS = ["preferred", "earliestArrival", "extraDrive", "serviceHistory", "serviceSkill",
   "rating", "onTimeRate", "replyRate", "fairShare", "proTieBreaker"];
@@ -136,6 +137,8 @@ export function validateConfig(key, v) {
     need(money(v.tripFee?.baseUsd) && money(v.tripFee?.perMileBeyondUsd) && count(v.tripFee?.includedMiles), "tripFee baseUsd, includedMiles, perMileBeyondUsd");
     need(pos(v.minimumBillableHours) && v.minimumBillableHours <= 4, "minimumBillableHours 0-4");
     for (const [k, f] of Object.entries(v.roadsideFlatUsd || {})) need(pos(f) && f < 1000, `roadsideFlatUsd.${k} > 0`);
+  } else if (key === "serviceCoverage") {
+    e.push(...validateCoverage(v)); // rules in coverage.mjs (one state region OR metros + one rest)
   } else {
     e.push(`unknown config key "${key}"`);
   }

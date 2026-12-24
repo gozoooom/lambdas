@@ -291,6 +291,21 @@
         "Prod": "published"
       },
       "purpose": "POST /user/user_intention: saves onboarding interests (own|sell|research|buy|service) + legacy userIntention on the caller's ZoooomUser row, found by the verified sub (gateway mapping {__viaGateway, authSub, body}). 'service' added Dec 24 2026 (dev $LATEST only)."
+    },
+    {
+      "name": "CarsidoTermsAcceptance",
+      "handler": "index.handler",
+      "runtime": "nodejs22.x",
+      "aliases": {
+        "Dev": "$LATEST",
+        "Staging": "not created (dev only)",
+        "Prod": "not created (dev only)"
+      },
+      "gateway": "h7g4lqgvof GET /TermsStatus + POST /TermsAccept (CognitoCustomerAuthorizer), GET /MechanicTermsStatus + POST /MechanicTermsAccept (CognitoMechanicAuthorizer) via ${stageVariables.lambdaAlias}; dev STAGE only. lib/create-terms-acceptance-infra.sh",
+      "tables": "CarsidoTermsAcceptance_{env} (subject HASH + sk RANGE; append-only acceptance log customer#<sub>/mechanic#<sub> + versioned config rows config#terms; PITR). dev only.",
+      "iam": "Own role CarsidoTermsAcceptanceRole: Query/GetItem/PutItem on CarsidoTermsAcceptance_dev + own logs. No Update/Delete.",
+      "config": "Required versions per side in config#terms rows; bump with python3 lib/terms-config.py set-version <side> <doc> <version> --by staff:<name> --note ... (30 s cache).",
+      "purpose": "Versioned terms acceptance (mobile mechanic service terms DRAFT 2027-01-draft): who/when(ISO UTC)/version/ip/userAgent/appSurface/locale/source. Clients (carumas web proxy /api/terms, ZoooomMechanic web, ZoooomMechApp) gate sign-in on it. Unit: node --test functions/CarsidoTermsAcceptance/test.mjs; e2e: python3 e2e/terms_acceptance_e2e.py"
     }
   ]
 }

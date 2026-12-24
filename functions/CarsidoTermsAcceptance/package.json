@@ -1,0 +1,7 @@
+{
+  "name": "carsido-terms-acceptance",
+  "version": "1.0.0",
+  "description": "Versioned terms acceptance log for Carsido customers and mechanics (append-only, DEV first)",
+  "type": "module",
+  "main": "index.mjs"
+}

@@ -1,4 +1,4 @@
-"""E2E for consumer service coverage on DEV.
+"""E2E for consumer service coverage on DEV or STAGING (E2E_ENV=staging; prod refused).
 
 Public:  GET/POST /ServiceCoverage on the mechanic gateway h7g4lqgvof/dev (CarsidoMechanicEngine:Dev).
 Staff:   ZoooomInternalServiceCoverage on the internal API 0ntan6ver9/dev (ZoooomInternalStaffAuth).
@@ -13,11 +13,25 @@ its waitlist rows."""
 import json, os, subprocess, sys, tempfile, time, urllib.request, uuid
 
 REGION = "us-west-2"
-PUBLIC = "https://h7g4lqgvof.execute-api.us-west-2.amazonaws.com/dev/ServiceCoverage"
-STAFF_API = "https://0ntan6ver9.execute-api.us-west-2.amazonaws.com/dev"
-STAFF_POOL = "us-west-2_TXqy6UVpM"
+# E2E_ENV=dev (default) | staging. NEVER prod: this test switches regions ON. Prod gets read-only checks only.
+ENV = os.environ.get("E2E_ENV", "dev").lower()
+ENVS = {
+    "dev":     {"alias": "Dev",     "public": "https://h7g4lqgvof.execute-api.us-west-2.amazonaws.com/dev/ServiceCoverage",
+                "staff_api": "https://0ntan6ver9.execute-api.us-west-2.amazonaws.com/dev", "pool": "us-west-2_TXqy6UVpM"},
+    "staging": {"alias": "Staging", "public": "https://h7g4lqgvof.execute-api.us-west-2.amazonaws.com/staging/ServiceCoverage",
+                "staff_api": "https://hmrs6qv2aj.execute-api.us-west-2.amazonaws.com/staging", "pool": "us-west-2_dlLUWVauL"},
+}
+if ENV not in ENVS:
+    sys.exit(f"E2E_ENV must be dev or staging (got {ENV!r}); this test flips coverage ON and must never run against prod")
+E = ENVS[ENV]
+ALIAS = E["alias"]
+PUBLIC = E["public"]
+STAFF_API = E["staff_api"]
+STAFF_POOL = E["pool"]
 STAFF_EMAIL = "e2e-service-coverage@e2e.carsido.com"
-WAITLIST = "CarsidoServiceWaitlist_dev"
+WAITLIST = f"CarsidoServiceWaitlist_{ENV}"
+OTHER_WAITLISTS = [f"CarsidoServiceWaitlist_{e}" for e in ("dev", "staging", "prod") if e != ENV]
+print(f"service coverage e2e against {ENV.upper()}")
 results = []
 
 def ok(name, cond, detail=""):
@@ -36,7 +50,7 @@ def invoke(fn, payload):
                     "--payload", f"file://{pf}", out], capture_output=True, check=True)
     d = json.load(open(out)); os.remove(pf); os.remove(out); return d
 
-def engine(payload): return invoke("CarsidoMechanicEngine:Dev", payload)
+def engine(payload): return invoke(f"CarsidoMechanicEngine:{ALIAS}", payload)
 
 def staff(method, resource, query=None, body=None):
     """The event API Gateway hands the staff lambda after ZoooomInternalStaffAuth verified the token."""
@@ -44,7 +58,7 @@ def staff(method, resource, query=None, body=None):
           "body": json.dumps(body) if body is not None else None,
           "requestContext": {"authorizer": {"claims": {"iss": f"https://cognito-idp.{REGION}.amazonaws.com/{STAFF_POOL}",
                                                         "token_use": "id", "email": STAFF_EMAIL, "sub": "e2e-staff"}}}}
-    r = invoke("ZoooomInternalServiceCoverage:Dev", ev)
+    r = invoke(f"ZoooomInternalServiceCoverage:{ALIAS}", ev)
     return r["statusCode"], json.loads(r["body"] or "{}")
 
 def http(method, url, body=None, headers=None):
@@ -137,6 +151,12 @@ s, r, _ = http("POST", PUBLIC, {"zip": "89101", "email": email.upper()})
 ok("waitlist POST again (same zip+email, any case) -> ok, idempotent", s == 200 and r == {"ok": True}, (s, r))
 row = aws("dynamodb", "get-item", "--table-name", WAITLIST, "--key", json.dumps({"zip": {"S": "89101"}, "email": {"S": email}})).get("Item", {})
 ok("waitlist row: regionId nv, consent version, createdAt", row.get("regionId", {}).get("S") == "nv" and row.get("consentVersion", {}).get("S") == "notify-v1" and row.get("createdAt"), row)
+for other in OTHER_WAITLISTS:  # two-sided: the opt-in landed in THIS env's table and in no other
+    try:
+        hit = (aws("dynamodb", "get-item", "--table-name", other, "--key", json.dumps({"zip": {"S": "89101"}, "email": {"S": email}})) or {}).get("Item")
+    except RuntimeError as e:
+        hit = None if "ResourceNotFoundException" in str(e) else str(e)
+    ok(f"waitlist row absent from {other}", not hit, hit)
 s, r, _ = http("POST", PUBLIC, {"zip": "89101", "email": "not-an-email"})
 ok("waitlist bad email -> 400", s == 400, (s, r))
 s, r, _ = http("POST", PUBLIC, {"zip": "00000", "email": email})

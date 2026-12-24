@@ -1194,3 +1194,207 @@ test("coverage: waitlist input + staff county picker", () => {
   assert.deepEqual(cs["06075"], ["CA", "San Francisco County", "41860"]);
   assert.ok(Object.values(cs).every((r) => r[0] === "CA"));
 });
+
+// ── customer service requests (Dec 24 2026): hybrid pricing, voucher, quotes ──
+import {
+  pricingMode, priceInstant, voucherDecision, voucherStatus, newVoucher, withVoucher, validateDraft, validateLines,
+  nextQuote, acceptError, slotError, customerStatus, mechanicQuoteStatus, requestIdFor, serviceRecordIdFor, consumerServices, liveQuotes,
+} from "./serviceRequests.mjs";
+import { county as countyOf } from "./pricing.mjs";
+import { combineServices } from "./engine.mjs";
+import { makeServiceRequests } from "./serviceRequestsStore.mjs";
+import { renderEmail } from "./serviceEmail.mjs";
+
+const SVC = DEFAULT_CONFIG.services, SLP = DEFAULT_CONFIG.localPricing, VCFG = { ...DEFAULT_CONFIG.voucher, enabled: true };
+const SRQ = DEFAULT_CONFIG.serviceRequests;
+const ST0 = Date.parse("2027-01-10T18:00:00Z");
+
+test("service pricing mode: instant only when every service is fixed, county known, expert", () => {
+  assert.equal(pricingMode({ serviceTypes: ["oil_change", "brakes"], mode: "expert", countyKnown: true }, SVC).mode, "instant");
+  assert.equal(pricingMode({ serviceTypes: ["oil_change", "diagnostics"], mode: "expert", countyKnown: true }, SVC).mode, "quote");
+  assert.equal(pricingMode({ serviceTypes: ["oil_change"], mode: "guided", countyKnown: true }, SVC).mode, "quote");
+  assert.equal(pricingMode({ serviceTypes: ["oil_change"], mode: "expert", countyKnown: false }, SVC).reason, "no_county_price");
+  assert.equal(pricingMode({ serviceTypes: ["other"], mode: "expert", countyKnown: true }, SVC).mode, "quote");
+  assert.equal(pricingMode({ serviceTypes: [], mode: "expert", countyKnown: true }, SVC).mode, "quote");
+  for (const k of ["ac_recharge", "pre_purchase_inspection", "battery"]) assert.equal(SVC[k].pricing, "fixed", k);
+  for (const k of ["diagnostics", "electrical", "ev_high_voltage"]) assert.equal(SVC[k].pricing, "quote", k);
+});
+test("service catalog for customers never offers roadside, tow or detailing", () => {
+  const c = consumerServices(SVC);
+  for (const k of ["tow", "detailing", "jump_start", "fuel_delivery", "tires"]) assert.ok(!c.includes(k), k);
+  assert.ok(validateConfig("services", { ...SVC, tow: { ...SVC.tow, consumer: true } }).some((e) => /never offered/.test(e)));
+  assert.ok(validateConfig("services", { ...SVC, oil_change: { ...SVC.oil_change, pricing: "maybe" } }).length);
+  const { errors } = validateDraft({ serviceTypes: ["tow"], mode: "expert" }, SVC, DEFAULT_CONFIG.engine, SRQ, ST0);
+  assert.ok(errors.some((e) => /not offered/.test(e)));
+});
+test("service instant price: SF county average, one trip fee per visit, flat battery", () => {
+  const sf = countyOf("06075");
+  const p = priceInstant(["oil_change", "brakes"], SVC, sf, SLP);
+  assert.deepEqual(p.lines.map((l) => [l.kind, l.amount]), [["labor", 60], ["labor", 180], ["trip", 25]]);
+  assert.equal(p.subtotal, 265);
+  const b = priceInstant(["battery"], SVC, sf, SLP);
+  assert.deepEqual(b.lines.map((l) => l.amount), [85]); assert.equal(b.subtotal, 85);
+  assert.equal(priceInstant(["diagnostics", "ev_high_voltage"], SVC, sf, SLP), null); // no standard time -> cannot be fixed
+});
+test("voucher: min spend before voucher, expiry, one claim, reserved for this request only, double redeem", () => {
+  const v = newVoucher("c1", VCFG, 1, "home", ST0);
+  assert.equal(v.expiresAt, new Date(ST0 + 180 * 86400000).toISOString());
+  assert.equal(voucherStatus(v, ST0), "available");
+  assert.deepEqual(voucherDecision(v, VCFG, 85, ST0), { applies: true, amount: 25 });
+  assert.equal(voucherDecision(v, VCFG, 49.99, ST0).reason, "min_spend");
+  assert.equal(voucherDecision(v, VCFG, 50, ST0).applies, true);
+  assert.equal(voucherDecision(v, VCFG, 85, ST0 + 181 * 86400000).reason, "expired");
+  assert.equal(voucherStatus(v, ST0 + 181 * 86400000), "expired");
+  assert.equal(voucherDecision(v, { ...VCFG, enabled: false }, 85, ST0).reason, "disabled");
+  assert.equal(voucherDecision(null, VCFG, 85, ST0).reason, "not_claimed");
+  const reserved = { ...v, status: "reserved", reservedFor: "srq_a" };
+  assert.equal(voucherDecision(reserved, VCFG, 85, ST0, "srq_a").applies, true);  // re-dispatch of the same request
+  assert.equal(voucherDecision(reserved, VCFG, 85, ST0, "srq_b").reason, "reserved_elsewhere");
+  const released = { ...reserved, status: "available", reservedFor: undefined };
+  assert.equal(voucherDecision(released, VCFG, 85, ST0, "srq_b").applies, true); // cancel gave it back
+  assert.equal(voucherDecision({ ...v, status: "redeemed" }, VCFG, 85, ST0).reason, "already_used");
+  const priced = withVoucher([{ label: "Oil change", kind: "labor", amount: 60 }, { label: "Trip fee", kind: "trip", amount: 25 }], 85, { applies: true, amount: 25 });
+  assert.equal(priced.total, 60); assert.equal(priced.lines.at(-1).kind, "voucher"); assert.equal(priced.lines.at(-1).amount, -25);
+  assert.ok(validateConfig("voucher", { ...VCFG, fundedBy: "mechanic" }).length, "never mechanic-funded");
+  assert.ok(validateConfig("voucher", { ...VCFG, minSpend: 10 }).length, "min spend >= amount");
+  assert.equal(DEFAULT_CONFIG.voucher.enabled, false, "seed is OFF; dev turns it on by config version");
+});
+test("quote versioning: re-quote = v+1, stale or expired accept refused, lines totalled server-side", () => {
+  const v = validateLines([{ label: "Diagnosis", kind: "labor", amount: 89.999 }, { label: "Trip", kind: "trip", amount: 25 }], SRQ);
+  assert.deepEqual(v.errors, []); assert.equal(v.total, 115);
+  assert.ok(validateLines([{ label: "Discount", kind: "voucher", amount: 25 }], SRQ).errors.length, "mechanic cannot add a voucher line");
+  assert.ok(validateLines([{ label: "x", kind: "labor", amount: -5 }], SRQ).errors.length);
+  assert.ok(validateLines([], SRQ).errors.length);
+  const q1 = nextQuote(null, { ...v, slotStart: "a", slotEnd: "b" }, SRQ, ST0);
+  const q2 = nextQuote(q1, { ...v, total: 99, slotStart: "a", slotEnd: "b" }, SRQ, ST0 + 1000);
+  assert.equal(q1.version, 1); assert.equal(q2.version, 2);
+  assert.equal(acceptError(q2, 1, ST0 + 2000), "quote_changed");
+  assert.equal(acceptError(q2, 2, ST0 + 2000), null);
+  assert.equal(acceptError(q2, 2, ST0 + 49 * 3600000), "quote_expired");
+  const draft = { windowStart: "2027-01-11T16:00:00Z", windowEnd: "2027-01-11T20:00:00Z" };
+  assert.equal(slotError("2027-01-11T17:00:00Z", "2027-01-11T18:00:00Z", draft, ST0), null);
+  assert.equal(slotError("2027-01-11T19:30:00Z", "2027-01-11T21:00:00Z", draft, ST0), "slot_outside_window");
+  const row = { quotes: { a: { ...q1, sentAt: "2027-01-10T18:00:01Z" }, b: { ...q2, status: "declined" } } };
+  assert.deepEqual(liveQuotes(row, ST0).map((q) => q.mechanicUserId), ["a"]);
+});
+test("service status: instant engine statuses + job map to the contract; mechanic sees not_chosen", () => {
+  assert.equal(customerStatus({ status: "offered" }), "matching");
+  assert.equal(customerStatus({ status: "no_match" }), "no_mechanic");
+  assert.equal(customerStatus({ status: "booked", jobId: "j" }, { status: "in_progress" }), "in_progress");
+  assert.equal(customerStatus({ status: "booked", jobId: "j" }, { status: "arrived", pendingChange: { status: "pending" } }), "change_requested");
+  assert.equal(customerStatus({ status: "booked", jobId: "j" }, { status: "completed" }), "completed");
+  assert.equal(customerStatus({ status: "quote_ready" }), "quote_ready");
+  const row = { status: "booked", jobId: "j", mechanicUserId: "a", quotes: { a: { status: "accepted" }, b: { status: "sent" } } };
+  assert.equal(mechanicQuoteStatus(row, "a", {}).myQuoteStatus, "accepted");
+  assert.equal(mechanicQuoteStatus(row, "b", {}).myQuoteStatus, "not_chosen");
+  assert.equal(mechanicQuoteStatus({ status: "awaiting_quote" }, "c", { status: "declined" }).status, "declined");
+});
+test("service ids: retried submit and repeated completion are deterministic", () => {
+  assert.equal(requestIdFor("u1", "key-123456"), requestIdFor("u1", "key-123456"));
+  assert.notEqual(requestIdFor("u1", "key-123456"), requestIdFor("u2", "key-123456"));
+  assert.equal(serviceRecordIdFor("job_1"), serviceRecordIdFor("job_1"));
+  assert.match(serviceRecordIdFor("job_1"), /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+});
+test("matcher: a multi-service visit needs every capability and takes the summed time", () => {
+  const combo = combineServices(SVC, ["oil_change", "brakes"]);
+  assert.equal(combo.typicalMinutes, 135); assert.equal(combo.requiresVerified, true);
+  const onlyOil = mech("a", { profile: { capabilities: { basic_maintenance: { status: "claimed" } } } });
+  const both = mech("b");
+  const r = match(req({ serviceTypes: ["oil_change", "brakes"] }), [onlyOil, both], config, NOW);
+  assert.deepEqual(r.matches.map((m) => m.mechanicUserId), ["b"]);
+  assert.equal(r.rejected[0].reason, "missing_capability");
+  const m = r.matches[0];
+  assert.equal((Date.parse(m.endAt) - Date.parse(m.arrivalAt)) / 60000, 135);
+});
+test("service pushes + emails carry no address, name or ZIP", () => {
+  const t = pushText("quote_request", { label: "Brakes", requestId: "srq_1" }, TZ);
+  assert.equal(t.data.type, "quote_request"); assert.doesNotMatch(t.body, /\d{5}/);
+  const e = renderEmail("booked", { firstName: "Ann", service: "Oil change", vehicle: { year: 2020, make: "Honda", model: "Civic" }, when: "Fri 10:00 AM" }, "dev");
+  assert.match(e.subject, /Carsido/); assert.match(e.text, /No payment is taken/); assert.doesNotMatch(e.html, /srq_/);
+});
+
+// A tiny in-memory DynamoDB for the completion path (only what completeService uses).
+function memDdb(tables) {
+  class C { constructor(input) { this.input = input; } }
+  const cmd = { GetCommand: class extends C {}, PutCommand: class extends C {}, QueryCommand: class extends C {}, UpdateCommand: class extends C {},
+    TransactWriteCommand: class extends C {}, BatchGetCommand: class extends C {} };
+  const keyOf = (k) => JSON.stringify(Object.keys(k).sort().map((x) => [x, k[x]]));
+  const tbl = (n) => (tables[n] ||= new Map());
+  const cancel = () => Object.assign(new Error("cancel"), { name: "TransactionCanceledException" });
+  const ccfE = () => Object.assign(new Error("ccf"), { name: "ConditionalCheckFailedException" });
+  const keyFields = { R: ["requestId"], J: ["jobId"], V: ["customerUserId", "entry"], SRQ: ["serviceId", "vehicleId"], VEH: ["vin", "userId"] };
+  const keyFor = (name, item) => Object.fromEntries(keyFields[name].map((f) => [f, item[f]]));
+  function applyUpdate(name, i) {
+    const it = tbl(name).get(keyOf(i.Key)) || { ...i.Key };
+    const v = i.ExpressionAttributeValues || {}, n = i.ExpressionAttributeNames || {};
+    const c = i.ConditionExpression || "";
+    if (c.includes("attribute_not_exists(completedNotifiedAt)") && it.completedNotifiedAt) throw ccfE();
+    if (c.includes("reservedFor = :rid") && c.startsWith("#s = :r") && !(it.status === v[":r"] && it.reservedFor === v[":rid"])) throw ccfE();
+    if (c.includes("voucher.#vs = :res") && it.voucher?.status !== "reserved") throw ccfE();
+    if (c.includes("NOT contains(serviceRecords, :sid)") && (it.serviceRecords || []).includes(v[":sid"])) throw ccfE();
+    const setPart = i.UpdateExpression.replace(/^SET /, "").split(" REMOVE ")[0];
+    for (const a of setPart.split(/,\s*(?![^()]*\))/)) {
+      const [lhs, rhs] = a.split(" = ").map((x) => x.trim());
+      const field = n[lhs] || lhs;
+      if (rhs.startsWith("list_append")) { const m = rhs.match(/:(\w+)\)$/); it[field] = [...(it[field] || []), ...v[`:${m[1]}`]]; }
+      else it[field] = v[rhs];
+    }
+    tbl(name).set(keyOf(i.Key), it);
+  }
+  const ddb = { async send(c) {
+    const i = c.input;
+    if (c instanceof cmd.GetCommand) return { Item: tbl(i.TableName).get(keyOf(i.Key)) };
+    if (c instanceof cmd.UpdateCommand) { applyUpdate(i.TableName, i); return {}; }
+    if (c instanceof cmd.PutCommand) { tbl(i.TableName).set(keyOf(keyFor(i.TableName, i.Item)), i.Item); return {}; }
+    if (c instanceof cmd.TransactWriteCommand) {
+      for (const x of i.TransactItems) {
+        if (x.Put && x.Put.ConditionExpression?.startsWith("attribute_not_exists") && tbl(x.Put.TableName).has(keyOf(keyFor(x.Put.TableName, x.Put.Item)))) throw cancel();
+      }
+      try { for (const x of i.TransactItems) if (x.Update) { const copy = new Map(tbl(x.Update.TableName)); try { applyUpdate(x.Update.TableName, x.Update); } catch (e) { tables[x.Update.TableName] = copy; throw e; } } }
+      catch { throw cancel(); }
+      for (const x of i.TransactItems) if (x.Put) tbl(x.Put.TableName).set(keyOf(keyFor(x.Put.TableName, x.Put.Item)), x.Put.Item);
+      return {};
+    }
+    throw new Error("unsupported " + c.constructor.name);
+  } };
+  return { ddb, cmd };
+}
+
+test("completion is idempotent: ONE service record, voucher redeemed once, one email, only for the customer's own car", async () => {
+  const tables = {};
+  const { ddb, cmd } = memDdb(tables);
+  const emails = [];
+  const cfg = { services: { value: SVC, version: 3 }, serviceRequests: { value: SRQ, version: 1 }, voucher: { value: VCFG, version: 2 } };
+  const svc = makeServiceRequests({ ddb, T: { request: "R", job: "J", voucher: "V", serviceRecord: "SRQ", vehicle: "VEH", quoteInvite: "QI" }, cmd,
+    loadAll: async (keys) => Object.fromEntries(keys.map((k) => [k, cfg[k]])), getProfile: async () => null, dispatcher: () => null,
+    runMatch: async () => ({}), push: async () => {}, email: async (kind) => { emails.push(kind); }, photoUrl: null,
+    coverage: {}, county: () => null });
+  const vin = "1HGCM82633A004352";
+  tables.VEH = new Map([[JSON.stringify([["userId", "cust"], ["vin", vin]]), { vin, userId: "cust", mileage: 40000, serviceRecords: ["old"] }]]);
+  tables.V = new Map([[JSON.stringify([["customerUserId", "cust"], ["entry", "voucher"]]), { customerUserId: "cust", entry: "voucher", status: "reserved", reservedFor: "srq_1", amount: 25 }]]);
+  const row = { requestId: "srq_1", kind: "service", customerUserId: "cust", customerEmail: "a@e2e.carsido.com",
+    draft: { serviceTypes: ["oil_change"], vehicle: { garageVehicleId: vin, year: 2003, make: "Honda", model: "Accord", mileage: 41000 } },
+    pricing: { lines: [{ label: "Oil change", kind: "labor", amount: 60 }, { label: "Trip fee", kind: "trip", amount: 25 }], subtotal: 85, total: 60 },
+    voucher: { status: "reserved", amount: 25 } };
+  tables.R = new Map([[JSON.stringify([["requestId", "srq_1"]]), row]]);
+  const job = { jobId: "job_x", requestId: "srq_1", kind: "service", masterMechanicId: "shop-1", mechanicUserId: "m1" };
+  await svc.completeService(job, ST0);
+  await svc.completeService(job, ST0 + 5000);  // a retry / repeated "completed"
+  const records = [...(tables.SRQ || new Map()).values()];
+  assert.equal(records.length, 1);
+  assert.equal(records[0].serviceId, serviceRecordIdFor("job_x"));
+  assert.equal(records[0].vehicleId, vin); assert.equal(records[0].mechanicId, "shop-1"); assert.deepEqual(records[0].serviceDetails, ["Oil change"]);
+  const veh = [...tables.VEH.values()][0];
+  assert.deepEqual(veh.serviceRecords, ["old", serviceRecordIdFor("job_x")]); assert.equal(veh.mileage, 41000);
+  const vstate = [...tables.V.values()].find((x) => x.entry === "voucher");
+  assert.equal(vstate.status, "redeemed");
+  assert.equal([...tables.V.values()].filter((x) => x.kind === "redeemed").length, 1);
+  assert.deepEqual(emails, ["completed"]);
+  const saved = [...tables.R.values()][0];
+  assert.equal(saved.record.serviceRecordId, serviceRecordIdFor("job_x"));
+
+  // Not the customer's car: no record.
+  tables.R.set(JSON.stringify([["requestId", "srq_2"]]), { ...row, requestId: "srq_2", voucher: null, draft: { ...row.draft, vehicle: { ...row.draft.vehicle, garageVehicleId: "SOMEONEELSE000000" } } });
+  await svc.completeService({ ...job, jobId: "job_y", requestId: "srq_2" }, ST0);
+  assert.equal(tables.SRQ.size, 1);
+});

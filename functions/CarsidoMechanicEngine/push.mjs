@@ -33,6 +33,14 @@ export function pushText(kind, p, tz) {
     case "job_offer": return { title: "New job request", body: `${p.label} · arrive ${when}. Tap to accept or decline.`, data: { type: "offer", requestId: p.requestId } };
     case "job_booked": return { title: "Job booked", body: `${p.label} · arrive ${when}.`, data: { type: "job", jobId: p.jobId } };
     case "job_cancelled": return { title: "Job cancelled by the customer", body: `${p.label} · ${when}. It is off your schedule.`, data: { type: "job", jobId: p.jobId } };
+    // Customer service requests (Dec 24 2026). Service + time only: never the address,
+    // the customer's name or the ZIP on a lock screen.
+    case "quote_request": return { title: "New quote request", body: `${p.label}. Tap to send a quote.`, data: { type: "quote_request", requestId: p.requestId } };
+    case "quote_accepted": return { title: "Quote accepted", body: `${p.label} · arrive ${when}. It is on your schedule.`, data: { type: "quote_accepted", requestId: p.requestId, jobId: p.jobId } };
+    case "customer_answered": return { title: "The customer answered", body: `${p.label}. Tap to read and quote.`, data: { type: "quote_request", requestId: p.requestId } };
+    case "change_approved": return { title: "Extra work approved", body: `${p.label}. The customer approved your change.`, data: { type: "change_approved", jobId: p.jobId } };
+    case "change_declined": return { title: "Extra work declined", body: `${p.label}. The customer declined your change.`, data: { type: "change_declined", jobId: p.jobId } };
+    case "reschedule_requested": return { title: "Reschedule requested", body: `${p.label}. The customer asked for a new time.`, data: { type: "job", jobId: p.jobId } };
     default: return null;
   }
 }

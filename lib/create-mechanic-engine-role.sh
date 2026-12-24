@@ -10,6 +10,14 @@
 #              ZoooomMechanicReward_{env} (reward rows, incl. transactions),
 #              KycSession_{env} (GetItem: the liveness session id)
 #              CarsidoServiceWaitlist_{env} (consumer "notify me" opt-ins: Get/Put/Update/Scan only)
+#              CUSTOMER SERVICE REQUESTS (Dec 24 2026, DEV ONLY until promoted):
+#              CarsidoServiceVoucher_{env} (voucher ledger: Get/Put/Update, incl. transactions)
+#              ZoooomServiceRecord_dev (PutItem: one record per completed job)
+#              ZoooomVehicle_dev (GetItem ownership check + UpdateItem serviceRecords link)
+#              ZoooomUser_dev (Query: email notification preference)
+#              The three Zoooom tables are scoped to _dev on purpose: a staging/prod promote
+#              must add its own env here deliberately.
+#   SES        ses:SendEmail from noreply@zoooom.app only (quote_ready / booked / completed)
 #   S3         carsido-mechanic-credentials-{env}-754623618539/{cred,photo}/*
 #   KMS        the calendar token keys alias/carsido-mechanic-calendar-{env}
 #   Lambda     invoke ZoooomKycStart/Upload/Run (the shared KYC engine)
@@ -40,6 +48,12 @@ POLICY=$(cat <<JSON
  {"Sid":"ShopMembership","Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:Query"],"Resource":["${T}/ZoooomMechanicUserShop_*","${T}/ZoooomMechanicUserShop_*/index/*"]},
  {"Sid":"KycSessionRead","Effect":"Allow","Action":"dynamodb:GetItem","Resource":"${T}/KycSession_*"},
  {"Sid":"ServiceWaitlist","Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:PutItem","dynamodb:UpdateItem","dynamodb:Scan"],"Resource":"${T}/CarsidoServiceWaitlist_*"},
+ {"Sid":"ServiceVoucher","Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:PutItem","dynamodb:UpdateItem","dynamodb:Query"],"Resource":"${T}/CarsidoServiceVoucher_*"},
+ {"Sid":"ServiceRecordWriteDev","Effect":"Allow","Action":"dynamodb:PutItem","Resource":"${T}/ZoooomServiceRecord_dev"},
+ {"Sid":"GarageVehicleDev","Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:UpdateItem"],"Resource":"${T}/ZoooomVehicle_dev"},
+ {"Sid":"UserPrefsReadDev","Effect":"Allow","Action":"dynamodb:Query","Resource":"${T}/ZoooomUser_dev"},
+ {"Sid":"ServiceEmail","Effect":"Allow","Action":"ses:SendEmail","Resource":"arn:aws:ses:${REGION}:${ACCT}:identity/*",
+  "Condition":{"StringEquals":{"ses:FromAddress":"noreply@zoooom.app"}}},
  {"Sid":"CredentialFiles","Effect":"Allow","Action":["s3:PutObject","s3:GetObject","s3:DeleteObject"],
   "Resource":["arn:aws:s3:::carsido-mechanic-credentials-*-${ACCT}/cred/*","arn:aws:s3:::carsido-mechanic-credentials-*-${ACCT}/photo/*"]},
  {"Sid":"CalendarTokenKeys","Effect":"Allow","Action":["kms:Encrypt","kms:Decrypt"],"Resource":[${KMS_KEYS}]},

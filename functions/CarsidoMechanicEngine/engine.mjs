@@ -51,13 +51,16 @@ export function hardFilter(c, request, service, config) {
   if (!p.takingJobs) return "not_taking_jobs";
   if ((request.neverMatchMechanicIds || []).includes(p.mechanicUserId)) return "never_match";
   if ((request.excludeMechanicIds || []).includes(p.mechanicUserId)) return "already_tried";
-  // STATE LAW before skill: the class must be open for this mechanic's service state,
-  // credentials and background check (onboarding.mjs eligibility(), stored on the profile).
-  if (service.serviceClass && !(p.eligibleClasses || []).includes(service.serviceClass)) return "not_eligible_in_state";
-  const cap = p.capabilities?.[service.capability];
-  if (!cap) return "missing_capability";
-  if (cap.status === "paused") return "capability_paused";
-  if (service.requiresVerified && cap.status !== "verified") return "capability_not_verified";
+  // A multi-service request (combineServices) must pass every part.
+  for (const part of service.parts || [service]) {
+    // STATE LAW before skill: the class must be open for this mechanic's service state,
+    // credentials and background check (onboarding.mjs eligibility(), stored on the profile).
+    if (part.serviceClass && !(p.eligibleClasses || []).includes(part.serviceClass)) return "not_eligible_in_state";
+    const cap = p.capabilities?.[part.capability];
+    if (!cap) return "missing_capability";
+    if (cap.status === "paused") return "capability_paused";
+    if (part.requiresVerified && cap.status !== "verified") return "capability_not_verified";
+  }
   if (request.vehicleType && Array.isArray(p.vehicleTypes) && p.vehicleTypes.length
       && !p.vehicleTypes.includes(request.vehicleType)) return "vehicle_type";
   if ((service.tools || []).some((t) => !(p.tools || []).includes(t))) return "missing_tools";
@@ -75,7 +78,9 @@ export function hardFilter(c, request, service, config) {
 export function onTimeCheck(c, request, service, config, now) {
   const p = c.profile, eng = config.engine, dt = eng.driveTime;
   const winStart = Date.parse(request.windowStart), winEnd = Date.parse(request.windowEnd);
-  const duration = (p.typicalMinutes?.[request.serviceType] ?? service.typicalMinutes) * MIN;
+  const duration = (service.parts
+    ? service.parts.reduce((sum, part) => sum + (p.typicalMinutes?.[part.key] ?? part.typicalMinutes), 0)
+    : (p.typicalMinutes?.[request.serviceType] ?? service.typicalMinutes)) * MIN;
   const gap = (p.gapMinutes ?? eng.defaultGapMinutes) * MIN;
   const dailyLimit = p.dailyJobLimit ?? eng.defaultDailyJobLimit;
   const tz = p.timeZone || "America/Los_Angeles";
@@ -200,8 +205,29 @@ function rankKeys(m, request, config, opts) {
  * @param candidates [{ profile, jobs, busy, plan, jobsLast7Days }]
  * @param config    { engine, services } values
  */
+/**
+ * Several catalog services done in ONE visit (customer service requests, Dec 24 2026).
+ * A mechanic must pass the state-law class + capability gate of EVERY part; the visit
+ * takes the sum of the parts' typical minutes; tools are the union. One service = itself.
+ */
+export function combineServices(services, keys) {
+  const uniq = [...new Set(keys || [])];
+  const parts = uniq.map((k) => (services?.[k] ? { key: k, ...services[k] } : null));
+  if (!parts.length || parts.some((x) => !x)) return null;
+  if (parts.length === 1) return services[uniq[0]];
+  return {
+    label: parts.map((x) => x.label).join(" + "), parts,
+    capability: parts[0].capability, requiresVerified: parts.some((x) => x.requiresVerified),
+    typicalMinutes: parts.reduce((sum, x) => sum + x.typicalMinutes, 0),
+    tools: [...new Set(parts.flatMap((x) => x.tools || []))],
+    vehicleTypes: parts.find((x) => x.vehicleTypes)?.vehicleTypes,
+  };
+}
+
 export function match(request, candidates, config, now, opts = {}) {
-  const service = config.services?.[request.serviceType];
+  const service = Array.isArray(request.serviceTypes) && request.serviceTypes.length > 1
+    ? combineServices(config.services, request.serviceTypes)
+    : config.services?.[request.serviceType];
   if (!service) return { error: "unknown_service", serviceType: request.serviceType };
   if (!isLoc(request.location)) return { error: "location_required" };
   const ws = Date.parse(request.windowStart), we = Date.parse(request.windowEnd);

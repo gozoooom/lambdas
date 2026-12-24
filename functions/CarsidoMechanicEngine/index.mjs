@@ -34,7 +34,16 @@
  *                                            iCal feed their own calendar app subscribes to.
  *   GET  /MechanicJobs?masterMechanicId=&from=&to=   COGNITO. My open offers + my jobs.
  *   POST /MechanicJobs {action, masterMechanicId, ...}  COGNITO.
- *        accept-offer | decline-offer | job-status | cancel-job
+ *        accept-offer | decline-offer | job-status | cancel-job | rate-customer
+ *        CUSTOMER SERVICE REQUESTS (Dec 24 2026; serviceRequestsStore.mjs):
+ *        | send-quote {requestId, lines[], diagnosticOnly, slotStart, slotEnd, note?, idempotencyKey?}
+ *        | decline-request {requestId, reason} | ask-question {requestId, text}
+ *        | request-change {jobId, lines[], note}        GET also returns quoteRequests[] (ZIP + city only)
+ *   GET|POST /ServiceRequests                  CUSTOMER COGNITO (CognitoCustomerAuthorizer + customerAuth.mjs).
+ *        GET [?requestId=] | POST {action: price-preview | submit | accept-quote | decline-quote
+ *        | approve-change | cancel | reschedule | answer}. Contract: REQUESTS-CONTRACT.md.
+ *   GET|POST /ServiceVoucher                   CUSTOMER COGNITO. The $25 voucher: status | {action:"claim"}.
+ *   POST /ServicePricePreview                  PUBLIC. price-preview for a signed-out intake (no voucher).
  *
  * DIRECT INVOKE ONLY (IAM; no gateway route, so no customer or mechanic can reach these):
  *   {action:"match", request}                          rank mechanics for a booking request
@@ -42,7 +51,7 @@
  *   {action:"choose", requestId, customerUserId, choice}   wait for preferred | someone now
  *   {action:"customer-cancel", requestId, customerUserId}
  *   {action:"get-request", requestId}
- *   {action:"sweep-offers"}                            EventBridge, every minute
+ *   {action:"sweep-offers"}                            EventBridge, every minute (also expires quote requests)
  *   {action:"sync-calendars"}                          EventBridge, every 15 minutes
  *   {action:"config-get", key, version?}               read a config key
  *   {action:"config-put", key, value, changedBy, note, expectVersion}   new validated version
@@ -93,6 +102,11 @@ import { makeOnboarding } from "./onboardingStore.mjs";
 import { makeIdentity } from "./identity.mjs";
 import { checkZip, launched, lookupZip, regionFor, stampCoverage, summarize, waitlistCounts, waitlistInput, countiesFor, ZIP } from "./coverage.mjs";
 import { county as countyRow, countiesInState, defaultRate, servicePrice, compareToLocal, countyData } from "./pricing.mjs";
+import { TransactWriteCommand, BatchGetCommand } from "@aws-sdk/lib-dynamodb";
+import { SESClient, SendEmailCommand } from "@aws-sdk/client-ses";
+import { customerCaller } from "./customerAuth.mjs";
+import { makeServiceRequests } from "./serviceRequestsStore.mjs";
+import { makeEmailer } from "./serviceEmail.mjs";
 
 const REGION = process.env.AWS_REGION || "us-west-2";
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: REGION }), {
@@ -112,6 +126,12 @@ const tables = (context) => {
     env: envFromContext(context),
     userShop: `ZoooomMechanicUserShop${s}`,
     waitlist: `CarsidoServiceWaitlist${s}`,
+    // Customer service requests (Dec 24 2026)
+    quoteInvite: `CarsidoMechanicQuoteInvite${s}`,
+    voucher: `CarsidoServiceVoucher${s}`,
+    serviceRecord: `ZoooomServiceRecord${s}`,
+    vehicle: `ZoooomVehicle${s}`,
+    user: `ZoooomUser${s}`,
   };
 };
 
@@ -753,8 +773,47 @@ function ratingsFor(T) {
     onMechanicRated: (id, stars, now) => onboardingFor(T).onMechanicRated(id, stars, now) });
 }
 
+const ses = new SESClient({ region: REGION });
+
+/** Customer service requests (instant + quote), the voucher, completion records. */
+function serviceFor(T) {
+  return makeServiceRequests({
+    ddb, T, loadAll: (keys) => loadAll(ddb, T.config, keys), getProfile: (id) => getProfile(T, id),
+    cmd: { GetCommand, PutCommand, QueryCommand, UpdateCommand, TransactWriteCommand, BatchGetCommand },
+    dispatcher: () => dispatcherFor(T),
+    runMatch: (request, now) => runMatch(T, request, now),
+    push: makePush({ ddb, T, GetCommand, UpdateCommand }),
+    email: makeEmailer({ ses, SendEmailCommand, env: T.env, prefsFor: async (userId) => {
+      const r = await ddb.send(new QueryCommand({ TableName: T.user, KeyConditionExpression: "IdUser = :u", ExpressionAttributeValues: { ":u": userId }, Limit: 1 }));
+      const u = r.Items?.[0];
+      return u ? (u.notificationPreferences || u.preferences || {}) : null;
+    } }),
+    photoUrl: (k) => identityFor(T).photoUrl(k),
+    coverage: { lookupZip, check: async (zip) => checkZip((await loadConfig(ddb, T.config, COVERAGE_KEY)).value, zip) },
+    county: countyRow,
+  });
+}
+
+async function serviceHttp(event, context, T, now, path) {
+  if (path.endsWith("/ServicePricePreview")) {
+    if (event.httpMethod !== "POST") return reply(405, { error: "method_not_allowed" });
+    const { http = 200, ...rest } = await serviceFor(T).pricePreview(null, JSON.parse(event.body || "{}"), now);
+    return reply(http, rest);
+  }
+  const caller = customerCaller(event, context);
+  if (!caller.ok) return reply(401, { error: caller.reason, detail: caller.detail });
+  const body = event.httpMethod === "POST" ? JSON.parse(event.body || "{}") : {};
+  const svc = serviceFor(T);
+  const r = path.endsWith("/ServiceVoucher")
+    ? await svc.voucherHttp(event.httpMethod, caller, body, now)
+    : await svc.customerHttp(event.httpMethod, caller, event.queryStringParameters || {}, body, now);
+  const { http = 200, ...rest } = r;
+  return reply(http, rest);
+}
+
 function dispatcherFor(T) {
   return makeDispatch({
+    hooks: serviceFor(T).hooks,
     ddb, T,
     loadAll: (keys) => loadAll(ddb, T.config, keys),
     matchFor: (request, now, profile) => runMatch(T, request, now, profile || null),
@@ -788,10 +847,18 @@ async function mechanicJobs(event, context, T, now) {
     const from = Date.parse(q.from) || now - 86400000;
     const to = Date.parse(q.to) || now + 14 * 86400000;
     if (to - from > 62 * 86400000) return reply(400, { error: "range at most 62 days" });
-    return reply(200, await d.myOffersAndJobs(caller.userId, new Date(from).toISOString(), new Date(to).toISOString(), now));
+    const mine = await d.myOffersAndJobs(caller.userId, new Date(from).toISOString(), new Date(to).toISOString(), now);
+    return reply(200, { ...mine, quoteRequests: await serviceFor(T).quoteRequestsFor(caller.userId, now) });
   }
 
   const action = str(body.action, 40);
+  if (["send-quote", "decline-request", "ask-question", "request-change"].includes(action)) {
+    const svc = serviceFor(T);
+    const r = await svc.mechanicAction(action, caller.userId, body, now);
+    await svc.flush();
+    const { http = 200, ...rest } = r;
+    return reply(http, rest);
+  }
   const id = str(body.requestId || body.jobId, 80);
   if (!id) return reply(400, { error: "requestId or jobId required" });
   let r;
@@ -801,7 +868,7 @@ async function mechanicJobs(event, context, T, now) {
   else if (action === "cancel-job") r = await withFlush(d, (x) => x.mechanicCancel(id, caller.userId, str(body.reason, 300), now));
   else if (action === "rate-customer") r = await ratingsFor(T).rate("mechanic", id, caller.userId,
     { customerStars: body.customerStars, tags: body.tags, comment: body.comment }, now);
-  else return reply(400, { error: "unknown_action", actions: ["accept-offer", "decline-offer", "job-status", "cancel-job", "rate-customer"] });
+  else return reply(400, { error: "unknown_action", actions: ["accept-offer", "decline-offer", "job-status", "cancel-job", "rate-customer", "send-quote", "decline-request", "ask-question", "request-change"] });
   const { http = 200, ...rest } = r;
   if (rest.job) { const { customerUserId, ...job } = rest.job; rest.job = job; } // mechanic never gets the customer id
   return reply(http, rest);
@@ -835,8 +902,10 @@ async function direct(event, T, now, context) {
       if (!row || row.customerUserId !== str(event.customerUserId, 80)) return { error: "not_found" };
       return ratingView(row, "customer");
     }
-    case "sweep-offers":
-      return withFlush(dispatcherFor(T), (d) => d.sweep(now));
+    case "sweep-offers": {
+      const offers = await withFlush(dispatcherFor(T), (d) => d.sweep(now));
+      return { ...offers, ...(await serviceFor(T).sweepQuotes(now)) };
+    }
     case "sync-calendars":
       return calendarsFor(T).sweep(now, async (id) => (await getProfile(T, id))?.timeZone,
         () => (context?.getRemainingTimeInMillis ? context.getRemainingTimeInMillis() : Infinity));
@@ -907,6 +976,7 @@ export const handler = async (event, context) => {
     if (path.endsWith("/MechanicCalendar") && event.httpMethod === "GET") return await calendarFeed(event, T, now);
     if (path.endsWith("/MechanicSettings")) return await settings(event, context, T, now);
     if (path.endsWith("/MechanicJobs")) return await mechanicJobs(event, context, T, now);
+    if (path.endsWith("/ServiceRequests") || path.endsWith("/ServiceVoucher") || path.endsWith("/ServicePricePreview")) return await serviceHttp(event, context, T, now, path);
     return reply(404, { error: "not_found" });
   } catch (e) {
     if (e instanceof SyntaxError) return reply(400, { error: "invalid_json" });

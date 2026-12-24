@@ -130,20 +130,23 @@ export const DEFAULT_CONFIG = {
   // serviceClass = the STATE-LAW gate (stateRules); capability = the SKILL gate. A job
   // needs both. standardHours = Carsido's standard time for the default price
   // (localPricing); roadside services are flat-priced there instead.
+  // CUSTOMER SERVICE REQUESTS (Dec 24 2026, hybrid pricing): pricing "fixed" = a set
+  // county-average price, booked right away; "quote" = matched mechanics send a quote.
+  // consumer false = never offered in the customer request flow (roadside/tow/detailing).
   services: {
-    oil_change:        { label: "Oil change",              capability: "basic_maintenance", requiresVerified: false, typicalMinutes: 45, serviceClass: "repair", standardHours: 0.5 },
-    battery:           { label: "12V battery replacement", capability: "basic_maintenance", requiresVerified: false, typicalMinutes: 40, serviceClass: "roadside_battery" },
-    tires:             { label: "Flat tire change (spare)", capability: "tires",            requiresVerified: false, typicalMinutes: 45, serviceClass: "roadside_tire" },
-    jump_start:        { label: "Jump start",              capability: "roadside",          requiresVerified: false, typicalMinutes: 20, serviceClass: "roadside_basic" },
-    fuel_delivery:     { label: "Fuel delivery",           capability: "roadside",          requiresVerified: false, typicalMinutes: 20, serviceClass: "roadside_basic" },
-    tow:               { label: "Tow",                     capability: "tow",               requiresVerified: false, typicalMinutes: 60, serviceClass: "tow" },
-    detailing:         { label: "Detailing",               capability: "detailing",         requiresVerified: false, typicalMinutes: 120, serviceClass: "detailing" },
-    brakes:            { label: "Brakes",                  capability: "brakes",            requiresVerified: true,  typicalMinutes: 90, serviceClass: "repair", standardHours: 1.5 },
-    diagnostics:       { label: "Check engine light diagnosis", capability: "diagnostics",  requiresVerified: true,  typicalMinutes: 60, serviceClass: "repair", standardHours: 1.0 },
-    electrical:        { label: "Electrical",              capability: "electrical",        requiresVerified: true,  typicalMinutes: 90, serviceClass: "repair", standardHours: 1.5 },
-    ac_recharge:       { label: "A/C recharge",            capability: "ac",                requiresVerified: true,  typicalMinutes: 60, serviceClass: "ac", standardHours: 1.0 },
-    ev_high_voltage:   { label: "EV high-voltage",         capability: "ev_high_voltage",   requiresVerified: true,  typicalMinutes: 120, vehicleTypes: ["ev"], serviceClass: "repair" },
-    pre_purchase_inspection: { label: "Pre-purchase inspection", capability: "inspection", requiresVerified: true, typicalMinutes: 75, serviceClass: "repair", standardHours: 1.0 },
+    oil_change:        { label: "Oil change",              capability: "basic_maintenance", requiresVerified: false, typicalMinutes: 45, serviceClass: "repair", standardHours: 0.5, pricing: "fixed", consumer: true },
+    battery:           { label: "12V battery replacement", capability: "basic_maintenance", requiresVerified: false, typicalMinutes: 40, serviceClass: "roadside_battery", pricing: "fixed", consumer: true },
+    tires:             { label: "Flat tire change (spare)", capability: "tires",            requiresVerified: false, typicalMinutes: 45, serviceClass: "roadside_tire", pricing: "quote", consumer: false },
+    jump_start:        { label: "Jump start",              capability: "roadside",          requiresVerified: false, typicalMinutes: 20, serviceClass: "roadside_basic", pricing: "quote", consumer: false },
+    fuel_delivery:     { label: "Fuel delivery",           capability: "roadside",          requiresVerified: false, typicalMinutes: 20, serviceClass: "roadside_basic", pricing: "quote", consumer: false },
+    tow:               { label: "Tow",                     capability: "tow",               requiresVerified: false, typicalMinutes: 60, serviceClass: "tow", pricing: "quote", consumer: false },
+    detailing:         { label: "Detailing",               capability: "detailing",         requiresVerified: false, typicalMinutes: 120, serviceClass: "detailing", pricing: "quote", consumer: false },
+    brakes:            { label: "Brakes",                  capability: "brakes",            requiresVerified: true,  typicalMinutes: 90, serviceClass: "repair", standardHours: 1.5, pricing: "fixed", consumer: true },
+    diagnostics:       { label: "Check engine light diagnosis", capability: "diagnostics",  requiresVerified: true,  typicalMinutes: 60, serviceClass: "repair", standardHours: 1.0, pricing: "quote", consumer: true },
+    electrical:        { label: "Electrical",              capability: "electrical",        requiresVerified: true,  typicalMinutes: 90, serviceClass: "repair", standardHours: 1.5, pricing: "quote", consumer: true },
+    ac_recharge:       { label: "A/C recharge",            capability: "ac",                requiresVerified: true,  typicalMinutes: 60, serviceClass: "ac", standardHours: 1.0, pricing: "fixed", consumer: true },
+    ev_high_voltage:   { label: "EV high-voltage",         capability: "ev_high_voltage",   requiresVerified: true,  typicalMinutes: 120, vehicleTypes: ["ev"], serviceClass: "repair", pricing: "quote", consumer: true },
+    pre_purchase_inspection: { label: "Pre-purchase inspection", capability: "inspection", requiresVerified: true, typicalMinutes: 75, serviceClass: "repair", standardHours: 1.0, pricing: "fixed", consumer: true },
   },
 
   // ── STATE RULES (user, Dec 23 2026: "follow the state regulation") ─────────
@@ -294,6 +297,35 @@ export const DEFAULT_CONFIG = {
     roadsideFlatUsd: { jump_start: 65, fuel_delivery: 65, tires: 75, battery: 85 },
     specialtyPremiumPerHourUsd: { ev_or_hybrid: 20, european: 20, diesel: 20 },
     ownDataSwitch: { minCompletedJobsPerCountyService: 20, blend: "weight = n/(n+min)" },
+  },
+
+  // ── $25 SERVICE VOUCHER (user, Dec 24 2026) ──────────────────────────────
+  // Carsido-funded: the mechanic is paid in full, it is never taken from their earnings.
+  // One per customer ever, any catalog service, minimum spend before the voucher,
+  // expires N days after the claim. Reserved at booking, released on cancel, redeemed on
+  // completion. OFF by default: dev turns it on with a config version until the terms
+  // are confirmed (staging/prod keep enabled:false).
+  voucher: {
+    enabled: false,
+    campaignId: "service-25-2027",
+    amount: 25,
+    minSpend: 50,
+    expiresDays: 180,
+    fundedBy: "carsido",
+  },
+
+  // ── CUSTOMER SERVICE REQUESTS (Dec 24 2026) ──────────────────────────────
+  // Hybrid: instant (fixed price, existing book/dispatch) or quote (fan-out to matched
+  // mechanics). Timers and limits here, never in code.
+  serviceRequests: {
+    quoteResponseHours: 24,     // mechanics have this long to quote (capped at the window start)
+    quoteValidHours: 48,        // a sent quote can be accepted for this long
+    maxQuoteInvites: 5,         // matched mechanics asked to quote
+    maxQuoteLines: 20,
+    maxQuoteLineUsd: 20000,
+    quoteMaxWindowDays: 7,      // a quote request may offer a window up to this long
+    quoteMatchService: "diagnostics", // what a symptom / "other" request is matched on
+    emails: true,               // quote_ready / booked / completed emails to the customer
   },
 
   // ── SERVICE COVERAGE (user, Dec 23 2026) ─────────────────────────────────

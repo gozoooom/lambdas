@@ -60,6 +60,12 @@ export function validateConfig(key, v) {
       need(pos(s.typicalMinutes), `services.${k}.typicalMinutes > 0`);
       if (s.serviceClass !== undefined) need(CLASSES.includes(s.serviceClass), `services.${k}.serviceClass: ${CLASSES.join("|")}`);
       if (s.standardHours !== undefined) need(pos(s.standardHours) && s.standardHours <= 12, `services.${k}.standardHours 0-12`);
+      if (s.pricing !== undefined) need(["fixed", "quote"].includes(s.pricing), `services.${k}.pricing: "fixed" | "quote"`);
+      if (s.consumer !== undefined) need(typeof s.consumer === "boolean", `services.${k}.consumer true/false`);
+      // A fixed price needs a standard time (or a roadside flat price in localPricing).
+      if (s.pricing === "fixed") need(s.standardHours !== undefined || s.serviceClass === "roadside_battery", `services.${k}: pricing "fixed" needs standardHours`);
+      // Roadside, tow and detailing are never offered in the customer request flow.
+      if (s.consumer === true) need(!["tow", "detailing", "roadside_basic", "roadside_tire"].includes(s.serviceClass), `services.${k}: ${s.serviceClass} is never offered to customers in this flow`);
     }
   } else if (key === "ratings") {
     need(Number.isInteger(v.revealAfterDays) && v.revealAfterDays >= 1 && v.revealAfterDays <= 60, "revealAfterDays 1-60");
@@ -137,6 +143,21 @@ export function validateConfig(key, v) {
     need(money(v.tripFee?.baseUsd) && money(v.tripFee?.perMileBeyondUsd) && count(v.tripFee?.includedMiles), "tripFee baseUsd, includedMiles, perMileBeyondUsd");
     need(pos(v.minimumBillableHours) && v.minimumBillableHours <= 4, "minimumBillableHours 0-4");
     for (const [k, f] of Object.entries(v.roadsideFlatUsd || {})) need(pos(f) && f < 1000, `roadsideFlatUsd.${k} > 0`);
+  } else if (key === "voucher") {
+    need(typeof v.enabled === "boolean", "enabled true/false");
+    need(typeof v.campaignId === "string" && /^[a-z0-9-]{3,40}$/.test(v.campaignId), "campaignId: lowercase-dashes");
+    need(pos(v.amount) && v.amount <= 200, "amount 1-200");
+    need(typeof v.minSpend === "number" && v.minSpend >= v.amount && v.minSpend <= 5000, "minSpend >= amount (a voucher never pays the whole bill), <= 5000");
+    need(Number.isInteger(v.expiresDays) && v.expiresDays >= 1 && v.expiresDays <= 730, "expiresDays 1-730");
+    need(v.fundedBy === "carsido", 'fundedBy: "carsido" (never taken from mechanic earnings)');
+  } else if (key === "serviceRequests") {
+    for (const k of ["quoteResponseHours", "quoteValidHours"]) need(pos(v[k]) && v[k] <= 336, `${k} 1-336`);
+    need(Number.isInteger(v.maxQuoteInvites) && v.maxQuoteInvites >= 1 && v.maxQuoteInvites <= 20, "maxQuoteInvites 1-20");
+    need(Number.isInteger(v.maxQuoteLines) && v.maxQuoteLines >= 1 && v.maxQuoteLines <= 50, "maxQuoteLines 1-50");
+    need(pos(v.maxQuoteLineUsd) && v.maxQuoteLineUsd <= 100000, "maxQuoteLineUsd 1-100000");
+    need(pos(v.quoteMaxWindowDays) && v.quoteMaxWindowDays <= 30, "quoteMaxWindowDays 1-30");
+    need(typeof v.quoteMatchService === "string" && /^[a-z0-9_]{2,40}$/.test(v.quoteMatchService), "quoteMatchService: a service key");
+    need(typeof v.emails === "boolean", "emails true/false");
   } else if (key === "serviceCoverage") {
     e.push(...validateCoverage(v)); // rules in coverage.mjs (one state region OR metros + one rest)
   } else {

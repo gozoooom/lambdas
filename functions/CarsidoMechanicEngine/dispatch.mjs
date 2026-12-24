@@ -23,15 +23,28 @@
  * push for MECHANIC targets (Expo, push.mjs). Pushes are sent by `flush()` AFTER
  * the booking is saved, so a slow push service can never hold up or undo a booking.
  * Customer-side delivery arrives with the Carsido app booking (phase 5).
+ *
+ * CUSTOMER SERVICE REQUESTS (Dec 24 2026, serviceRequestsStore.mjs) plug in through
+ * `hooks`, so this file keeps one booking path for every kind of request:
+ *   bookExtras(row, now)        -> {items, requestSet} extra TransactWrite items (voucher
+ *                                  reservation) that commit WITH the booking, or nothing
+ *   onBooked(row, job, now)     after a booking committed (customer email)
+ *   onRequestEnded(row, status, now)   no_match / cancelled (voucher release)
+ *   onServiceJobCompleted(job, now)    completion side effects; re-run on a repeated
+ *                                      completion, so they must be idempotent
+ * A service row (kind "service") keeps the exact address OUT of `request` (which offers
+ * show) in `privateAddress`; only the booked job, seen by its own mechanic, gets it.
  */
 import { randomUUID } from "node:crypto";
 import { GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { canTransition, nextStep, REQUEST_FINAL, JOB_TRANSITIONS, withCustomerContext } from "./jobs.mjs";
 import { ratingView } from "./ratings.mjs";
+import { publicVehicle } from "./serviceRequests.mjs";
+export { publicVehicle };
 
 const iso = (t) => new Date(t).toISOString();
 
-export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, ratings, onJobCompleted }) {
+export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, ratings, onJobCompleted, hooks = {} }) {
   const event = (kind, now, extra = {}) => ({ kind, at: iso(now), ...extra });
   const outbox = [];
 
@@ -89,7 +102,7 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
    * Create the job for one mechanic, atomically. `expect` guards the request state
    * (e.g. still offered to this mechanic). Returns { ok, job } or { ok:false, reason }.
    */
-  async function bookFor(row, mechanicUserId, now, expect) {
+  async function bookFor(row, mechanicUserId, now, expect, opts = {}) {
     const profile = await getProfile(mechanicUserId); // read bookingSeq BEFORE the calendar
     if (!profile) return { ok: false, reason: "no_profile" };
     const seen = profile.bookingSeq ?? 0;
@@ -101,7 +114,8 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
       jobId: `job_${randomUUID()}`, requestId: row.requestId, customerUserId: row.customerUserId,
       mechanicUserId, masterMechanicId: profile.masterMechanicId,
       serviceType: row.request.serviceType, vehicleType: row.request.vehicleType,
-      location: row.request.location, addressLabel: row.request.addressLabel, notes: row.request.notes,
+      location: row.request.location, addressLabel: row.privateAddress?.address || row.request.addressLabel, notes: row.request.notes,
+      ...(row.kind === "service" ? serviceJobFields(row) : {}),
       windowStart: row.request.windowStart, windowEnd: row.request.windowEnd,
       startAt: m.arrivalAt, endAt: m.endAt, driveMinutes: m.driveMinutes,
       bookingMode: m.bookingMode, status: "booked", createdAt: iso(now), updatedAt: iso(now),
@@ -113,6 +127,11 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
       ":tl": [event("booked", now, { mechanicUserId, jobId: job.jobId, arrivalAt: m.arrivalAt })], ":empty": [],
       ...expect.values,
     };
+    const extras = (hooks.bookExtras ? await hooks.bookExtras(row, now, { withoutItems: !!opts.noExtras }) : null) || { items: [], requestSet: {} };
+    let extraSet = "";
+    for (const [k, v] of Object.entries(extras.requestSet || {})) {
+      reqNames[`#x_${k}`] = k; reqValues[`:x_${k}`] = v; extraSet += `, #x_${k} = :x_${k}`;
+    }
     try {
       await ddb.send(new TransactWriteCommand({
         TransactItems: [
@@ -126,25 +145,31 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
           { Update: {
             TableName: T.request, Key: { requestId: row.requestId },
             UpdateExpression: "SET #s = :booked, jobId = :job, mechanicUserId = :mech, bookedAt = :now, updatedAt = :now, "
-              + "#tl = list_append(if_not_exists(#tl, :empty), :tl) REMOVE openOffer, offeredTo, offerExpiresAt",
+              + `#tl = list_append(if_not_exists(#tl, :empty), :tl)${extraSet} REMOVE openOffer, offeredTo, offerExpiresAt`,
             ConditionExpression: expect.cond,
             ExpressionAttributeNames: { ...reqNames, ...(expect.names || {}) },
             ExpressionAttributeValues: reqValues,
           } },
+          ...extras.items,
         ],
       }));
     } catch (e) {
       if (e.name === "TransactionCanceledException") {
         const reasons = (e.CancellationReasons || []).map((r) => r.Code);
+        // Only an extra (the voucher) failed: book without it rather than lose the slot.
+        if (extras.items.length && reasons.slice(0, 3).every((c) => !c || c === "None") && reasons.slice(3).some((c) => c === "ConditionalCheckFailed")) {
+          return bookFor(row, mechanicUserId, now, expect, { noExtras: true });
+        }
         return { ok: false, reason: reasons[0] === "ConditionalCheckFailed" ? "calendar_changed" : "request_changed", retry: true, codes: reasons };
       }
       throw e;
     }
     const tl = [
-      notify("job_booked", { mechanicUserId }, { jobId: job.jobId, arrivalAt: job.startAt, serviceType: job.serviceType }, now),
+      notify(row.mode === "quote" ? "quote_accepted" : "job_booked", { mechanicUserId }, { jobId: job.jobId, requestId: row.requestId, arrivalAt: job.startAt, serviceType: job.serviceType }, now),
       notify("job_booked", { customerUserId: row.customerUserId }, { jobId: job.jobId, arrivalAt: job.startAt }, now),
     ];
     await saveRequest(row, { updatedAt: iso(now) }, [], undefined, {}, tl).catch(() => {});
+    if (hooks.onBooked) await hooks.onBooked({ ...row, ...(extras.requestSet || {}) }, job, now).catch((e) => console.warn("onBooked", e.message));
     return { ok: true, job };
   }
 
@@ -191,21 +216,23 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
       if (status === "no_match") tl.push(notify("no_match", { customerUserId: row.customerUserId }, { requestId: row.requestId, reason: step.reason }, now));
       await saveRequest(row, { status, tried, updatedAt: iso(now), ...(step.reason ? { reason: step.reason } : {}) },
         ["openOffer", "offeredTo", "offerExpiresAt", "jobId", "mechanicUserId"], guard.cond, guard.values, tl);
+      if (status === "no_match" && hooks.onRequestEnded) await hooks.onRequestEnded(row, status, now);
       return { status, requestId: row.requestId, reason: step.reason, preferred: step.preferred };
     }
     await saveRequest(row, { status: "no_match", reason: "retries_exhausted", tried, updatedAt: iso(now) },
       ["openOffer", "offeredTo", "offerExpiresAt", "jobId", "mechanicUserId"], guard.cond, guard.values);
+    if (hooks.onRequestEnded) await hooks.onRequestEnded(row, "no_match", now);
     return { status: "no_match", requestId: row.requestId, reason: "retries_exhausted" };
   }
 
   // ── customer (direct invoke today; a consumer route in phase 5) ──────────────
-  async function book(customerUserId, requestIn, now) {
+  async function book(customerUserId, requestIn, now, extra = {}) {
     // Blocks, history and the preferred mechanic come from this customer's past jobs.
     const ctx = ratings ? await ratings.customerContext(customerUserId) : null;
     const request = withCustomerContext(requestIn, ctx);
     const row = {
       requestId: `req_${randomUUID()}`, customerUserId, request, status: "new", tried: [],
-      createdAt: iso(now), updatedAt: iso(now), timeline: [event("created", now)],
+      createdAt: iso(now), updatedAt: iso(now), timeline: [event("created", now)], ...extra,
     };
     await ddb.send(new PutCommand({ TableName: T.request, Item: row, ConditionExpression: "attribute_not_exists(requestId)" }));
     return dispatch(row, now);
@@ -243,6 +270,7 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
     }
     await saveRequest(row, { status: "cancelled", cancelledBy: "customer", updatedAt: iso(now) },
       ["openOffer", "offeredTo", "offerExpiresAt"], undefined, {}, [event("cancelled", now, { by: "customer" })]);
+    if (hooks.onRequestEnded) await hooks.onRequestEnded(row, "cancelled", now);
     return { status: "cancelled", requestId };
   }
 
@@ -320,9 +348,15 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
       })),
     ]);
     // A mechanic sees the job, the window and the address; never the customer's id or history.
-    const offerView = (o) => ({ requestId: o.requestId, serviceType: o.request.serviceType, vehicleType: o.request.vehicleType,
-      addressLabel: o.request.addressLabel, location: o.request.location, windowStart: o.request.windowStart,
-      windowEnd: o.request.windowEnd, arrivalAt: o.offerArrivalAt, notes: o.request.notes, offerExpiresAt: o.offerExpiresAt });
+    const offerView = (o) => (o.kind === "service"
+      // Customer service request: ZIP + city only until booked, never the address or who.
+      ? { requestId: o.requestId, serviceType: o.request.serviceType, serviceTypes: o.request.serviceTypes, vehicleType: o.request.vehicleType,
+        zip: o.draft?.zip, city: o.draft?.city || null, vehicle: publicVehicle(o.draft?.vehicle), windowStart: o.request.windowStart,
+        windowEnd: o.request.windowEnd, arrivalAt: o.offerArrivalAt, notes: o.request.notes, offerExpiresAt: o.offerExpiresAt,
+        pricing: o.pricing ? { lines: o.pricing.lines.filter((l) => l.kind !== "voucher"), subtotal: o.pricing.subtotal } : null }
+      : { requestId: o.requestId, serviceType: o.request.serviceType, vehicleType: o.request.vehicleType,
+        addressLabel: o.request.addressLabel, location: o.request.location, windowStart: o.request.windowStart,
+        windowEnd: o.request.windowEnd, arrivalAt: o.offerArrivalAt, notes: o.request.notes, offerExpiresAt: o.offerExpiresAt });
     const done = (jobs.Items || []).filter((j) => j.status === "completed").map((j) => j.jobId);
     const rows = ratings && done.length ? await ratings.rowsForJobs(done) : {};
     const jobView = ({ customerUserId, timeline, ...j }) => ({
@@ -337,6 +371,12 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
   async function setJobStatus(jobId, mechanicUserId, to, now) {
     const job = await getJob(jobId);
     if (!job || job.mechanicUserId !== mechanicUserId) return { http: 404, error: "not_found" };
+    if (job.status === to && to !== "cancelled") {
+      // A repeated tap or retry: same answer, and completion side effects are re-checked
+      // (they are idempotent: one service record per job, one voucher redemption).
+      if (to === "completed" && hooks.onServiceJobCompleted) await hooks.onServiceJobCompleted(job, now);
+      return { http: 200, jobId, status: to, idempotent: true };
+    }
     if (!canTransition(job.status, to) || to === "cancelled") {
       return { http: 409, error: "bad_transition", from: job.status, to, allowed: (JOB_TRANSITIONS_FOR(job.status)) };
     }
@@ -355,6 +395,7 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
     if (to === "en_route") notify("mechanic_on_the_way", { customerUserId: job.customerUserId }, { jobId }, now);
     if (to === "arrived") notify("mechanic_arrived", { customerUserId: job.customerUserId }, { jobId }, now);
     if (to === "completed") notify("job_completed_rate", { customerUserId: job.customerUserId, mechanicUserId }, { jobId }, now);
+    if (to === "completed" && hooks.onServiceJobCompleted) await hooks.onServiceJobCompleted({ ...job, status: to, completedAt: iso(now) }, now);
     return { http: 200, jobId, status: to };
   }
 
@@ -393,7 +434,26 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
     return { http: 200, jobId, status: "cancelled", strikeRecorded: true, customerRedispatch: next?.status ?? null };
   }
 
-  return { book, choose, customerCancel, accept, decline, sweep, myOffersAndJobs, setJobStatus, mechanicCancel, getRequest, flush, REQUEST_FINAL };
+  return { book, choose, customerCancel, accept, decline, sweep, myOffersAndJobs, setJobStatus, mechanicCancel, getRequest, getJob, bookFor, dispatch, flush, notify, REQUEST_FINAL };
+}
+
+
+/** What a booked service job carries for ITS mechanic only (the address and first name). */
+function serviceJobFields(row) {
+  return {
+    kind: "service",
+    serviceTypes: row.request.serviceTypes || [row.request.serviceType],
+    address: row.privateAddress?.address || null,
+    addressNotes: row.privateAddress?.addressNotes || null,
+    zip: row.draft?.zip || null, city: row.draft?.city || null,
+    customerFirstName: row.customerFirstName || null,
+    vehicle: publicVehicle(row.draft?.vehicle),
+    intake: row.draft ? { symptom: row.draft.symptom || null, onset: row.draft.onset || null, codes: row.draft.codes || [],
+      parts: row.draft.parts, safetyFlags: row.draft.safetyFlags || [], notes: row.draft.notes || null } : null,
+    slotLabel: row.draft?.slotLabel || null,
+    // The mechanic's price: the full amount. A Carsido voucher is never taken from it.
+    pricing: row.pricing ? { lines: row.pricing.lines.filter((l) => l.kind !== "voucher"), subtotal: row.pricing.subtotal, mode: row.mode } : null,
+  };
 }
 
 // The error lists what IS allowed (cancel has its own action).

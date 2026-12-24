@@ -1310,7 +1310,7 @@ test("service pushes + emails carry no address, name or ZIP", () => {
   const t = pushText("quote_request", { label: "Brakes", requestId: "srq_1" }, TZ);
   assert.equal(t.data.type, "quote_request"); assert.doesNotMatch(t.body, /\d{5}/);
   const e = renderEmail("booked", { firstName: "Ann", service: "Oil change", vehicle: { year: 2020, make: "Honda", model: "Civic" }, when: "Fri 10:00 AM" }, "dev");
-  assert.match(e.subject, /Carsido/); assert.match(e.text, /No payment is taken/); assert.doesNotMatch(e.html, /srq_/);
+  assert.match(e.subject, /Carsido/); assert.match(e.text, /charged by your mechanic's business/); assert.doesNotMatch(e.html, /srq_/);
 });
 
 // A tiny in-memory DynamoDB for the completion path (only what completeService uses).

@@ -23,12 +23,12 @@ export function emailCopy(kind, p) {
     case "quote_ready": return {
       subject: "Your Carsido quote is ready",
       heading: "A mechanic sent you a quote",
-      body: `A Carsido mechanic quoted ${p.service} for ${car}${p.total != null ? `: ${money(p.total)} estimated` : ""}. Review it and accept to book. No payment is taken in the app yet.`,
+      body: `A Carsido mechanic quoted ${p.service} for ${car}${p.total != null ? `: ${money(p.total)} estimated` : ""}. Review it and accept to book with a saved card. You're charged by your mechanic's business only after the service is done, including tax.`,
       cta: "Review your quote" };
     case "booked": return {
       subject: "Your Carsido service is booked",
       heading: "You're booked",
-      body: `${p.service} for ${car} is booked${p.when ? ` for ${p.when}` : ""}. Your mechanic${p.mechanicFirstName ? `, ${p.mechanicFirstName},` : ""} will come to you. No payment is taken in the app yet.`,
+      body: `${p.service} for ${car} is booked${p.when ? ` for ${p.when}` : ""}. Your mechanic${p.mechanicFirstName ? `, ${p.mechanicFirstName},` : ""} will come to you. Your card is saved. You're charged by your mechanic's business after the service is done, including tax.`,
       cta: "See your appointment" };
     case "completed": return {
       subject: "Your Carsido service is done",

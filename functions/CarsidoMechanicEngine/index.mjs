@@ -850,9 +850,9 @@ function extrasFor(T) {
     formatLocalTime,
     writeRecord: (row, job, now, opts) => serviceFor(T).writeServiceRecord(row, job, now, opts),
     onRequestEnded: (row, status, now) => serviceFor(T).hooks.onRequestEnded(row, status, now),
-    // Backend A (payments) plugs its late-fee charge in here: chargeLateFee(requestId, reason, amount) -> {status, ...}.
-    // Until then a late fee is recorded on the request as lateFee.status "pending_charge".
-    chargeLateFee: null,
+    // Backend A (payments, paymentsStore.mjs): chargeLateFee(requestId, reason, now) -> {status, amount, ...},
+    // idempotent per request. Until A's paymentsFor exists here the fee stays lateFee.status "pending_charge".
+    chargeLateFee: typeof paymentsFor === "function" ? (requestId, reason) => paymentsFor(T).chargeLateFee(requestId, reason, Date.now()) : null,
   });
   extrasCache.set(T.env, x);
   return x;

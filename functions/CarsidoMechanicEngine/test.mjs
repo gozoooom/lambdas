@@ -682,7 +682,7 @@ test("google: a token encrypted for one mechanic can't be decrypted as another",
 
 
 // ── onboarding: state rules, credentials, levels, activation, local pricing ──
-import { eligibility, computeLevel, badges, activationStep, licenseRequirementMet, stateRule } from "./onboarding.mjs";
+import { eligibility, computeLevel, badges, activationStep, licenseRequirementMet, stateRule, nameMatches, photoDecision } from "./onboarding.mjs";
 import { county, defaultRate, servicePrice, compareToLocal, countyData, countiesInState } from "./pricing.mjs";
 
 const SR = DEFAULT_CONFIG.stateRules;
@@ -697,70 +697,70 @@ test("matching: a job class the mechanic's state rules close is never offered", 
 });
 
 test("skipped credentials: tow + detailing + roadside only (no-license state, background clear)", () => {
-  const e = eligibility({ stateRules: SR, state: "OH", credentials: [], backgroundCheck: clear, now: T0 });
+  const e = eligibility({ stateRules: SR, state: "OH", credentials: [], backgroundCheck: clear, identityVerified: true, now: T0 });
   assert.deepEqual(e.eligibleClasses.sort(), ["detailing", "roadside_basic", "roadside_battery", "roadside_tire", "tow"]);
   assert.equal(e.blocked.repair.reason, "missing_credentials");
 });
 
 test("no background check: nothing at all", () => {
-  const e = eligibility({ stateRules: SR, state: "OH", credentials: [cred("ase")], backgroundCheck: { status: "pending" }, now: T0 });
+  const e = eligibility({ stateRules: SR, state: "OH", credentials: [cred("ase")], backgroundCheck: { status: "pending" }, identityVerified: true, now: T0 });
   assert.deepEqual(e.eligibleClasses, []);
   assert.equal(e.blocked.tow.reason, "background_check");
 });
 
 test("Group D: ASE, trade diploma or OEM certificate unlocks repair; A/C also needs EPA 609", () => {
   for (const t of ["ase", "trade_diploma", "oem_cert"]) {
-    const e = eligibility({ stateRules: SR, state: "OH", credentials: [cred(t)], backgroundCheck: clear, now: T0 });
+    const e = eligibility({ stateRules: SR, state: "OH", credentials: [cred(t)], backgroundCheck: clear, identityVerified: true, now: T0 });
     assert.ok(e.eligibleClasses.includes("repair"), t);
     assert.ok(!e.eligibleClasses.includes("ac"), `${t} without 609`);
   }
-  const e = eligibility({ stateRules: SR, state: "OH", credentials: [cred("ase"), cred("epa609")], backgroundCheck: clear, now: T0 });
+  const e = eligibility({ stateRules: SR, state: "OH", credentials: [cred("ase"), cred("epa609")], backgroundCheck: clear, identityVerified: true, now: T0 });
   assert.ok(e.eligibleClasses.includes("ac"));
-  const only609 = eligibility({ stateRules: SR, state: "OH", credentials: [cred("epa609")], backgroundCheck: clear, now: T0 });
+  const only609 = eligibility({ stateRules: SR, state: "OH", credentials: [cred("epa609")], backgroundCheck: clear, identityVerified: true, now: T0 });
   assert.ok(!only609.eligibleClasses.includes("ac"), "609 alone is not repair");
 });
 
 test("CA: ASE alone does NOT unlock repair; the BAR ARD does; tire/battery are minor services", () => {
-  const ase = eligibility({ stateRules: SR, state: "CA", credentials: [cred("ase")], backgroundCheck: clear, now: T0 });
+  const ase = eligibility({ stateRules: SR, state: "CA", credentials: [cred("ase")], backgroundCheck: clear, identityVerified: true, now: T0 });
   assert.ok(!ase.eligibleClasses.includes("repair"));
   assert.ok(ase.eligibleClasses.includes("roadside_tire") && ase.eligibleClasses.includes("roadside_battery"));
-  const ard = eligibility({ stateRules: SR, state: "CA", credentials: [cred("state_repair_registration", { state: "CA" })], backgroundCheck: clear, now: T0 });
+  const ard = eligibility({ stateRules: SR, state: "CA", credentials: [cred("state_repair_registration", { state: "CA" })], backgroundCheck: clear, identityVerified: true, now: T0 });
   assert.ok(ard.eligibleClasses.includes("repair"));
 });
 
 test("expired or unverified credentials do not count", () => {
-  const exp = eligibility({ stateRules: SR, state: "CA", credentials: [cred("state_repair_registration", { expiresAt: "2026-12-01" })], backgroundCheck: clear, now: T0 });
+  const exp = eligibility({ stateRules: SR, state: "CA", credentials: [cred("state_repair_registration", { expiresAt: "2026-12-01" })], backgroundCheck: clear, identityVerified: true, now: T0 });
   assert.ok(!exp.eligibleClasses.includes("repair"));
-  const sub = eligibility({ stateRules: SR, state: "CA", credentials: [cred("state_repair_registration", { status: "submitted" })], backgroundCheck: clear, now: T0 });
+  const sub = eligibility({ stateRules: SR, state: "CA", credentials: [cred("state_repair_registration", { status: "submitted" })], backgroundCheck: clear, identityVerified: true, now: T0 });
   assert.ok(!sub.eligibleClasses.includes("repair"));
 });
 
 test("FL: county license AND (registration OR solo statement)", () => {
-  const solo = eligibility({ stateRules: SR, state: "FL", credentials: [cred("fl_solo_statement")], backgroundCheck: clear, now: T0 });
+  const solo = eligibility({ stateRules: SR, state: "FL", credentials: [cred("fl_solo_statement")], backgroundCheck: clear, identityVerified: true, now: T0 });
   assert.ok(!solo.eligibleClasses.includes("repair"));
   assert.ok(!solo.eligibleClasses.includes("roadside_tire"), "FL tire waits for counsel: cautious rule");
-  const both = eligibility({ stateRules: SR, state: "FL", credentials: [cred("fl_solo_statement"), cred("county_business_license")], backgroundCheck: clear, now: T0 });
+  const both = eligibility({ stateRules: SR, state: "FL", credentials: [cred("fl_solo_statement"), cred("county_business_license")], backgroundCheck: clear, identityVerified: true, now: T0 });
   assert.ok(both.eligibleClasses.includes("repair") && both.eligibleClasses.includes("roadside_tire"));
   assert.ok(both.eligibleClasses.includes("roadside_basic"));
 });
 
 test("CT: repair and A/C closed until counsel confirms, whatever they upload", () => {
-  const e = eligibility({ stateRules: SR, state: "CT", credentials: [cred("state_repair_registration"), cred("ase"), cred("epa609")], backgroundCheck: clear, now: T0 });
+  const e = eligibility({ stateRules: SR, state: "CT", credentials: [cred("state_repair_registration"), cred("ase"), cred("epa609")], backgroundCheck: clear, identityVerified: true, now: T0 });
   assert.equal(e.blocked.repair.reason, "not_allowed_in_state");
   assert.equal(e.blocked.ac.reason, "not_allowed_in_state");
   assert.ok(e.eligibleClasses.includes("tow") && e.eligibleClasses.includes("roadside_tire"));
 });
 
 test("MI: battery needs facility registration; HI: tire exempt, battery needs the certificate", () => {
-  const mi = eligibility({ stateRules: SR, state: "MI", credentials: [], backgroundCheck: clear, now: T0 });
+  const mi = eligibility({ stateRules: SR, state: "MI", credentials: [], backgroundCheck: clear, identityVerified: true, now: T0 });
   assert.ok(!mi.eligibleClasses.includes("roadside_battery") && mi.eligibleClasses.includes("roadside_basic"));
-  const hi = eligibility({ stateRules: SR, state: "HI", credentials: [], backgroundCheck: clear, now: T0 });
+  const hi = eligibility({ stateRules: SR, state: "HI", credentials: [], backgroundCheck: clear, identityVerified: true, now: T0 });
   assert.ok(hi.eligibleClasses.includes("roadside_tire") && !hi.eligibleClasses.includes("roadside_battery"));
 });
 
 test("TX tow needs a tow license; Ohio tow does not", () => {
-  assert.ok(!eligibility({ stateRules: SR, state: "TX", credentials: [], backgroundCheck: clear, now: T0 }).eligibleClasses.includes("tow"));
-  assert.ok(eligibility({ stateRules: SR, state: "TX", credentials: [cred("tow_license")], backgroundCheck: clear, now: T0 }).eligibleClasses.includes("tow"));
+  assert.ok(!eligibility({ stateRules: SR, state: "TX", credentials: [], backgroundCheck: clear, identityVerified: true, now: T0 }).eligibleClasses.includes("tow"));
+  assert.ok(eligibility({ stateRules: SR, state: "TX", credentials: [cred("tow_license")], backgroundCheck: clear, identityVerified: true, now: T0 }).eligibleClasses.includes("tow"));
 });
 
 test("license states: activation counts at the verified license; NJ/OH/CT count at the first paid job", () => {
@@ -784,7 +784,7 @@ const LV = DEFAULT_CONFIG.levels;
 test("levels: New -> Verified -> Trusted -> Top Pro, cumulative", () => {
   const joined = new Date(T0 - 200 * 86400000).toISOString();
   assert.equal(computeLevel({ levels: LV, profile: {}, now: T0 }).level, "new");
-  const v = { joinedAt: joined, backgroundCheck: clear };
+  const v = { joinedAt: joined, backgroundCheck: clear, kyc: { status: "VERIFIED" } };
   assert.equal(computeLevel({ levels: LV, profile: v, credentials: [cred("ase")], now: T0 }).level, "verified");
   const t = { ...v, statCompleted: 12, statRatingSum: 47, statRatingCount: 10, statArrivals: 12, statOnTime: 11 };
   assert.equal(computeLevel({ levels: LV, profile: t, credentials: [cred("ase")], now: T0 }).level, "trusted");
@@ -801,9 +801,9 @@ test("levels: New -> Verified -> Trusted -> Top Pro, cumulative", () => {
 const AC = DEFAULT_CONFIG.activation;
 const ACT = { status: "reserved", reservedAt: "2027-01-05T00:00:00Z" };
 test("activation: reserve only for sign-ups in the window", () => {
-  assert.equal(activationStep({ activation: null, cfg: AC, profile: { joinedAt: "2027-01-05T00:00:00Z" }, now: T0 }).step, "reserve");
-  assert.equal(activationStep({ activation: null, cfg: AC, profile: { joinedAt: "2026-12-01T00:00:00Z" }, now: T0 }).step, "none");
-  assert.equal(activationStep({ activation: null, cfg: AC, profile: { joinedAt: "2027-01-05T00:00:00Z" }, now: Date.parse("2027-02-02T00:00:00Z") }).step, "none");
+  assert.equal(activationStep({ activation: null, cfg: AC, profile: { joinedAt: "2027-01-05T00:00:00Z", kyc: { status: "VERIFIED" } }, now: T0 }).step, "reserve");
+  assert.equal(activationStep({ activation: null, cfg: AC, profile: { joinedAt: "2026-12-01T00:00:00Z", kyc: { status: "VERIFIED" } }, now: T0 }).step, "none");
+  assert.equal(activationStep({ activation: null, cfg: AC, profile: { joinedAt: "2027-01-05T00:00:00Z", kyc: { status: "VERIFIED" } }, now: Date.parse("2027-02-02T00:00:00Z") }).step, "none");
 });
 test("activation: license state earns at verified license + clear background, immediately", () => {
   const p = { backgroundCheck: clear };
@@ -864,4 +864,40 @@ test("config validation refuses a broken state rule or price", () => {
   assert.ok(validateConfig("localPricing", { ...LP, rateFloor: 200 }).length);
   assert.ok(validateConfig("activation", { ...AC, signupEndsAt: "2026-01-01" }).length);
   assert.deepEqual(validateConfig("services", DEFAULT_CONFIG.services), []);
+});
+
+test("identity: skipping KYC opens no job class, holds no bonus spot, and caps the level at New", () => {
+  const e = eligibility({ stateRules: SR, state: "OH", credentials: [cred("ase")], backgroundCheck: clear, now: T0 });
+  assert.deepEqual(e.eligibleClasses, []);
+  assert.equal(e.blocked.tow.reason, "identity_check");
+  const a = activationStep({ activation: null, cfg: AC, profile: { joinedAt: "2027-01-05T00:00:00Z" }, now: T0 });
+  assert.equal(a.step, "none"); assert.equal(a.waiting, "identity_check");
+  const lv = computeLevel({ levels: LV, profile: { joinedAt: "2026-01-01", backgroundCheck: clear }, credentials: [cred("ase")], now: T0 });
+  assert.equal(lv.level, "new"); assert.ok(lv.next.missing.includes("identity_check"));
+});
+test("identity: a credential in someone else's name never counts", () => {
+  const e = eligibility({ stateRules: SR, state: "CA", credentials: [cred("state_repair_registration", { nameMatch: false })], backgroundCheck: clear, identityVerified: true, now: T0 });
+  assert.ok(!e.eligibleClasses.includes("repair"));
+  const ok2 = eligibility({ stateRules: SR, state: "CA", credentials: [cred("state_repair_registration", { nameMatch: true })], backgroundCheck: clear, identityVerified: true, now: T0 });
+  assert.ok(ok2.eligibleClasses.includes("repair"));
+});
+test("name match: last name required; first name or initial; accents, suffixes and case ignored", () => {
+  const id = { first: "JOSÉ", last: "GARCIA LOPEZ" };
+  assert.equal(nameMatches(id, "Jose Garcia Lopez"), true);
+  assert.equal(nameMatches(id, "J. Garcia-Lopez"), true);
+  assert.equal(nameMatches({ first: "Michael", last: "Smith" }, "Mike Smith Jr"), false);
+  assert.equal(nameMatches({ first: "Michael", last: "Smith" }, "MICHAEL A SMITH"), true);
+  assert.equal(nameMatches({ first: "Michael", last: "Smith" }, "Michael Jones"), false);
+  assert.equal(nameMatches(null, "Michael Smith"), null);
+  assert.equal(nameMatches({ first: "A", last: "B" }, ""), null);
+});
+test("profile photo: must be one face, match the verified ID, no sunglasses", () => {
+  const cfg = DEFAULT_CONFIG.identity.photo;
+  assert.equal(photoDecision({ faces: 1, similarity: 97 }, cfg).status, "approved");
+  assert.equal(photoDecision({ faces: 1, similarity: 85 }, cfg).status, "review");
+  assert.equal(photoDecision({ faces: 1, similarity: 40 }, cfg).reason, "does_not_match_id");
+  assert.equal(photoDecision({ faces: 2, similarity: 99 }, cfg).reason, "more_than_one_face");
+  assert.equal(photoDecision({ faces: 0 }, cfg).reason, "no_face");
+  assert.equal(photoDecision({ faces: 1, similarity: 99, sunglasses: true }, cfg).reason, "sunglasses");
+  assert.equal(photoDecision({ faces: 1, similarity: 99, moderationLabels: ["x"] }, cfg).status, "rejected");
 });

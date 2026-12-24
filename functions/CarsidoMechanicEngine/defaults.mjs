@@ -226,6 +226,18 @@ export const DEFAULT_CONFIG = {
     aseAreaCapabilities: { G1: ["basic_maintenance"], A5: ["brakes"], A6: ["electrical"], A7: ["ac"], A8: ["diagnostics"], L1: ["diagnostics"], L3: ["ev_high_voltage"], xEV: ["ev_high_voltage"] },
   },
 
+  // ── IDENTITY (user, Dec 23 2026) ─────────────────────────────────────────
+  // Every mechanic goes through Carsido's KYC (ZoooomKycRun: license read + barcode
+  // cross-check + liveness + face match + sanctions screen). Skipping is allowed, but
+  // then no job class opens, the activation bonus never reserves, and no reward pays.
+  // The verified name is checked against the name on every credential; the profile
+  // photo is checked against the face from the ID check, so nobody can pose as someone else.
+  identity: {
+    requiredForClasses: ["tow", "detailing", "roadside_basic", "roadside_tire", "roadside_battery", "repair", "ac"],
+    kycFlowType: "buyer",
+    photo: { passSimilarity: 90, reviewSimilarity: 80, maxMb: 8, blockSunglasses: true, fileTypes: ["image/jpeg", "image/png", "image/heic"] },
+  },
+
   // ── LEVELS (badges + tiers) — PROPOSED Dec 23 2026, pending the user's OK ──
   // Earned, never bought. Recomputed on every credential/background/rating/job change.
   levels: {
@@ -233,10 +245,10 @@ export const DEFAULT_CONFIG = {
     order: ["new", "verified", "trusted", "top_pro"],
     defs: {
       new:      { label: "New", requires: {} },
-      verified: { label: "Verified", requires: { backgroundCheckClear: true, verifiedCredential: true } },
-      trusted:  { label: "Trusted", requires: { backgroundCheckClear: true, verifiedCredential: true, minCompletedJobs: 10, minRatings: 5,
+      verified: { label: "Verified", requires: { identityVerified: true, backgroundCheckClear: true, verifiedCredential: true } },
+      trusted:  { label: "Trusted", requires: { identityVerified: true, backgroundCheckClear: true, verifiedCredential: true, minCompletedJobs: 10, minRatings: 5,
         minRating: 4.6, minOnTimeRate: 0.9, minDaysOnPlatform: 60, noOpenComplaints: true } },
-      top_pro:  { label: "Top Pro", requires: { backgroundCheckClear: true, verifiedCredential: true, minCompletedJobs: 50, minRatings: 20,
+      top_pro:  { label: "Top Pro", requires: { identityVerified: true, backgroundCheckClear: true, verifiedCredential: true, minCompletedJobs: 50, minRatings: 20,
         minRating: 4.8, minOnTimeRate: 0.95, minDaysOnPlatform: 180, noOpenComplaints: true, noComplaintsWithinDays: 180 } },
     },
     benefits: {

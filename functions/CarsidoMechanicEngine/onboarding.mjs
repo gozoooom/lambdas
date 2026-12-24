@@ -39,8 +39,10 @@ export function stateRule(stateRules, state) {
   };
 }
 
+// A credential counts only when VERIFIED, unexpired, and not in someone else's name
+// (nameMatch false = the holder name differs from the mechanic's verified ID).
 const verifiedTypes = (credentials, now) => new Set(credentials
-  .filter((c) => c.status === "verified" && !(c.expiresAt && Date.parse(c.expiresAt) < now))
+  .filter((c) => c.status === "verified" && c.nameMatch !== false && !(c.expiresAt && Date.parse(c.expiresAt) < now))
   .map((c) => c.type));
 
 function classMet(rule, have) {
@@ -55,7 +57,7 @@ function classMet(rule, have) {
  * @returns {{eligibleClasses: string[], blocked: object, needsBackgroundCheck: boolean}}
  * `blocked[class]` says why a class is closed: not_allowed_in_state | background_check | missing credentials.
  */
-export function eligibility({ stateRules, state, credentials = [], backgroundCheck, now }) {
+export function eligibility({ stateRules, state, credentials = [], backgroundCheck, now, identityVerified = false, identityRequiredFor = SERVICE_CLASSES }) {
   if (!state) return { eligibleClasses: [], blocked: { all: "no_service_state" }, needsBackgroundCheck: true };
   const rule = stateRule(stateRules, state);
   const have = verifiedTypes(credentials, now);
@@ -71,10 +73,11 @@ export function eligibility({ stateRules, state, credentials = [], backgroundChe
       if (!p.ok) { m.missing.push(...p.missing); m.ok = false; }
     }
     if (!m.ok) { blocked[cls] = { reason: "missing_credentials", missing: m.missing }; continue; }
+    if (identityRequiredFor.includes(cls) && !identityVerified) { blocked[cls] = { reason: "identity_check" }; continue; }
     if (bgRequired.has(cls) && !bgClear) { blocked[cls] = { reason: "background_check" }; continue; }
     eligible.push(cls);
   }
-  return { eligibleClasses: eligible, blocked, needsBackgroundCheck: !bgClear, group: rule.group, licenseState: rule.licenseState };
+  return { eligibleClasses: eligible, blocked, needsBackgroundCheck: !bgClear, needsIdentity: !identityVerified, group: rule.group, licenseState: rule.licenseState };
 }
 
 /** The credential(s) that make a license state's mechanic "activated" (the repair rule). */
@@ -125,9 +128,11 @@ export function computeLevel({ levels, profile, credentials = [], now }) {
   const complaints = (profile?.complaints || []).filter((c) => !c.cleared);
   const anyVerified = credentials.some((c) => c.status === "verified" && !(c.expiresAt && Date.parse(c.expiresAt) < now));
   const bgClear = profile?.backgroundCheck?.status === "clear";
+  const idOk = profile?.kyc?.status === "VERIFIED";
 
   const check = (req) => {
     const miss = [];
+    if (req.identityVerified && !idOk) miss.push("identity_check");
     if (req.backgroundCheckClear && !bgClear) miss.push("background_check");
     if (req.verifiedCredential && !anyVerified) miss.push("verified_credential");
     if (req.minCompletedJobs && completed < req.minCompletedJobs) miss.push(`jobs:${completed}/${req.minCompletedJobs}`);
@@ -167,6 +172,9 @@ export const levelAtLeast = (levels, have, need) => levels.order.indexOf(have) >
 export function activationStep({ activation: a, cfg, profile, licenseMet, licenseState, now, lowRating = false }) {
   if (!cfg?.enabled) return { step: "none" };
   const status = a?.status || null;
+  // No identity check = never activated (user, Dec 23 2026). The spot is reserved only
+  // once the ID is verified, so a mechanic who skips KYC never holds one of the 50.
+  if (!status && profile?.kyc?.status !== "VERIFIED") return { step: "none", waiting: "identity_check" };
   if (!status) {
     const t = Date.parse(profile?.joinedAt || new Date(now).toISOString());
     const open = t >= Date.parse(cfg.startsAt) && t <= Date.parse(cfg.signupEndsAt) && now <= Date.parse(cfg.signupEndsAt);
@@ -180,4 +188,34 @@ export function activationStep({ activation: a, cfg, profile, licenseMet, licens
   if (cfg.requireBackgroundCheck && profile?.backgroundCheck?.status !== "clear") return { step: "none", waiting: "background_check" };
   if (licenseState) return licenseMet ? { step: "earn", trigger: "license_verified" } : { step: "none", waiting: "license_verified" };
   return (profile?.statCompleted || 0) >= 1 ? { step: "earn", trigger: "first_paid_job" } : { step: "none", waiting: "first_paid_job" };
+}
+
+// ── identity: name on a credential vs the verified ID; profile photo vs the ID face ──
+const norm = (s) => String(s || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+  .replace(/[^a-z\s'-]/g, " ").replace(/['-]/g, "").split(/\s+/).filter((t) => t && !["jr", "sr", "ii", "iii", "iv", "mr", "mrs", "ms"].includes(t));
+
+/**
+ * Does the name printed on a credential belong to the person on the verified ID?
+ * Last name must appear; first name must appear or match by initial ("J. Smith").
+ * null = cannot tell (no verified ID yet, or no name on the credential).
+ */
+export function nameMatches(idName, holderName) {
+  const first = norm(idName?.first), last = norm(idName?.last), h = norm(holderName);
+  if (!last.length || !h.length) return null;
+  const lastOk = last.every((t) => h.includes(t)) || h.includes(last.join(""));
+  if (!lastOk) return false;
+  if (!first.length) return true;
+  const f = first[0];
+  return h.some((t) => t === f || (t.length === 1 && t === f[0]) || (f.length > 3 && t.startsWith(f.slice(0, 3)) && t.length > 3));
+}
+
+/** Profile photo vs the face from the verified ID check. */
+export function photoDecision({ faces, similarity, moderationLabels = [], sunglasses = false }, cfg) {
+  if (moderationLabels.length) return { status: "rejected", reason: "not_allowed_content" };
+  if (faces !== 1) return { status: "rejected", reason: faces ? "more_than_one_face" : "no_face" };
+  if (cfg.blockSunglasses && sunglasses) return { status: "rejected", reason: "sunglasses" };
+  if (similarity == null) return { status: "review", reason: "no_reference_face" };
+  if (similarity >= cfg.passSimilarity) return { status: "approved" };
+  if (similarity >= cfg.reviewSimilarity) return { status: "review", reason: "close_match" };
+  return { status: "rejected", reason: "does_not_match_id" };
 }

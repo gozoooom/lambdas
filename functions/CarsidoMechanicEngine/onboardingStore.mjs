@@ -23,7 +23,7 @@ import { randomUUID } from "node:crypto";
 import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
-import { eligibility, computeLevel, badges, activationStep, licenseRequirementMet, stateRule } from "./onboarding.mjs";
+import { eligibility, computeLevel, badges, activationStep, licenseRequirementMet, stateRule, nameMatches } from "./onboarding.mjs";
 
 const ACCT = "754623618539";
 const s3 = new S3Client({ region: process.env.AWS_REGION || "us-west-2" });
@@ -57,6 +57,8 @@ export function makeOnboarding({ ddb, T, loadAll, getProfile, cmd }) {
     aseAreas: c.aseAreas || null, school: c.school || null, status: c.status, submittedAt: c.submittedAt,
     reviewedAt: c.reviewedAt || null, rejectReason: c.status === "rejected" ? c.reviewNote || null : null,
     hasFile: !!(c.fileKeys || []).length,
+    holderName: c.holderName || c.attestation?.signedName || null,
+    nameMatch: c.nameMatch ?? null,
   });
 
   async function spotsLeft(cfg) {
@@ -163,9 +165,10 @@ export function makeOnboarding({ ddb, T, loadAll, getProfile, cmd }) {
   async function refresh(mechanicUserId, now) {
     let p = await getProfile(mechanicUserId);
     if (!p) return { error: "no_profile" };
-    const cfg = await loadAll(["stateRules", "credentials", "levels", "activation"]);
+    const cfg = await loadAll(["stateRules", "credentials", "levels", "activation", "identity"]);
     const creds = await credentials(mechanicUserId);
-    const el = eligibility({ stateRules: cfg.stateRules.value, state: p.serviceState, credentials: creds, backgroundCheck: p.backgroundCheck, now });
+    const el = eligibility({ stateRules: cfg.stateRules.value, state: p.serviceState, credentials: creds, backgroundCheck: p.backgroundCheck, now,
+      identityVerified: p.kyc?.status === "VERIFIED", identityRequiredFor: cfg.identity.value.requiredForClasses });
     const lv = computeLevel({ levels: cfg.levels.value, profile: p, credentials: creds, now });
     const bd = badges({ credentials: creds, backgroundCheck: p.backgroundCheck, credentialTypes: cfg.credentials.value.types, now });
 
@@ -198,7 +201,7 @@ export function makeOnboarding({ ddb, T, loadAll, getProfile, cmd }) {
   }
 
   /** Everything the onboarding screens need, in one object. */
-  async function view(mechanicUserId, now) {
+  async function view(mechanicUserId, now, photoUrl = async () => null) {
     const r = await refresh(mechanicUserId, now);
     if (r.error) return r;
     const { profile: p, credentials: creds, eligibility: el, level: lv, badges: bd, config: cfg } = r;
@@ -222,6 +225,15 @@ export function makeOnboarding({ ddb, T, loadAll, getProfile, cmd }) {
         waitingFor: r.activationStep?.waiting || null,
         howToEarn: rule?.licenseState ? "license_verified" : "first_paid_job",
       },
+      kyc: {
+        status: p.kyc?.status || (p.kycSkippedAt ? "skipped" : "not_started"),
+        name: p.kyc?.status === "VERIFIED" || p.kyc?.status === "REVIEW" ? p.kyc.name || null : null,
+        verificationId: p.kyc?.status === "started" ? p.kyc.verificationId : null,
+        skippedAt: p.kycSkippedAt || null,
+      },
+      profilePhoto: p.profilePhoto ? { status: p.profilePhoto.status, source: p.profilePhoto.source, similarity: p.profilePhoto.similarity ?? null,
+        url: p.profilePhoto.status !== "rejected" ? await photoUrl(p.profilePhoto.key) : null } : null,
+      photoOffer: p.photoOffer?.key ? { url: await photoUrl(p.photoOffer.key) } : null,
       credentialTypes: cfg.credentials.value.types,
       config: { stateRules: cfg.stateRules.version, credentials: cfg.credentials.version, levels: cfg.levels.version, activation: cfg.activation.version },
     };
@@ -267,6 +279,8 @@ export function makeOnboarding({ ddb, T, loadAll, getProfile, cmd }) {
       row.aseAreas = areas;
     }
     if (t.needsSchool) { row.school = str(b.school, 120); if (!row.school) err.push("school"); }
+    // The name printed on the document: checked against the verified ID.
+    if (!t.attestation) { row.holderName = str(b.holderName, 120); if (!row.holderName) err.push("holderName: the name printed on the document"); }
     if (t.attestation) {
       const name = str(b.signedName, 80);
       if (!name || b.agree !== true) err.push("signedName + agree:true (the statement)");
@@ -288,6 +302,7 @@ export function makeOnboarding({ ddb, T, loadAll, getProfile, cmd }) {
       row.fileKeys = keys;
     }
     if (err.length) return { http: 400, error: "invalid_credential", details: err };
+    row.nameMatch = p.kyc?.status === "VERIFIED" ? nameMatches(p.kyc.name, row.holderName || row.attestation?.signedName) : null;
     // A signed statement is the credential itself: it counts once signed. Everything
     // else waits for staff ("verified license, not just upload": user, Dec 23 2026).
     if (t.attestation) Object.assign(row, { status: "verified", reviewedBy: "self_attested", reviewedAt: iso(now) });
@@ -329,10 +344,18 @@ export function makeOnboarding({ ddb, T, loadAll, getProfile, cmd }) {
     if (b.decision === "rejected" && !str(b.note, 300)) return { error: "note required to reject (the mechanic sees it)" };
     const cur = (await ddb.send(new GetCommand({ TableName: credTable, Key: { mechanicUserId: id, credentialId: cid } }))).Item;
     if (!cur) return { error: "not_found" };
+    if (b.decision === "verified") {
+      const owner = await getProfile(id);
+      if (owner?.kyc?.status !== "VERIFIED") return { error: "identity_not_verified", detail: "The mechanic must pass the ID check before a credential can be verified (the name has to match)." };
+      if (cur.nameMatch === false && !(b.overrideNameMatch === true && str(b.note, 300))) {
+        return { error: "name_mismatch", detail: "The name on the document does not match the verified ID. Verify only with overrideNameMatch:true and a note (e.g. legal name change).", idName: owner.kyc.name, holderName: cur.holderName };
+      }
+    }
     const set = { status: b.decision, reviewedBy: by, reviewedAt: iso(now), reviewNote: str(b.note, 300) || null };
     if (b.expiresAt) set.expiresAt = String(b.expiresAt).slice(0, 10);
     if (Array.isArray(b.aseAreas)) set.aseAreas = b.aseAreas.map((x) => str(x, 4)).filter(Boolean);
     if (b.lookupChecked) set.lookupChecked = { url: str(b.lookupChecked, 300), at: iso(now) };
+    if (b.decision === "verified" && cur.nameMatch === false) set.nameMatch = "override";
     const names = Object.fromEntries(Object.keys(set).map((k) => [`#${k}`, k]));
     await ddb.send(new UpdateCommand({ TableName: credTable, Key: { mechanicUserId: id, credentialId: cid },
       UpdateExpression: `SET ${Object.keys(set).map((k) => `#${k} = :${k}`).join(", ")} REMOVE pendingReview`,
@@ -359,7 +382,14 @@ export function makeOnboarding({ ddb, T, loadAll, getProfile, cmd }) {
   async function staffQueue() {
     const r = await ddb.send(new QueryCommand({ TableName: credTable, IndexName: "PendingReviewIndex",
       KeyConditionExpression: "pendingReview = :p", ExpressionAttributeValues: { ":p": "1" } }));
-    return { pending: (r.Items || []).map((c) => ({ mechanicUserId: c.mechanicUserId, ...credentialView(c), fileKeys: c.fileKeys })) };
+    const owners = {};
+    for (const id of new Set((r.Items || []).map((c) => c.mechanicUserId))) {
+      const p = await getProfile(id);
+      owners[id] = { kycStatus: p?.kyc?.status || (p?.kycSkippedAt ? "skipped" : "not_started"), idName: p?.kyc?.status === "VERIFIED" ? p.kyc.name || null : null,
+        contactName: p?.contactName || null, serviceState: p?.serviceState || null };
+    }
+    return { pending: (r.Items || []).sort((a, b) => (a.submittedAt < b.submittedAt ? -1 : 1))
+      .map((c) => ({ mechanicUserId: c.mechanicUserId, ...credentialView(c), fileKeys: c.fileKeys, owner: owners[c.mechanicUserId] })) };
   }
 
   async function staffFileUrl(b) {

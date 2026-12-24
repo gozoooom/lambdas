@@ -56,7 +56,7 @@ if prev and "activation" in prev:
             "--update-expression", "ADD held :m", "--expression-attribute-values", json.dumps({":m": {"N": "-1"}}))
     aws("dynamodb", "delete-item", "--table-name", f"ZoooomMechanicReward_{ENV}", "--key", json.dumps({"rewardId": {"S": f"mobile_activation#{ME}"}}))
 aws("dynamodb", "update-item", "--table-name", f"CarsidoMechanicProfile_{ENV}", "--key", json.dumps({"mechanicUserId": {"S": ME}}),
-    "--update-expression", "SET joinedAt = :now REMOVE activation, backgroundCheck, serviceState, serviceCountyFips, serviceCountyName, credentialsSkippedAt, complaints, lowestMechanicStars, hourlyRate",
+    "--update-expression", "SET joinedAt = :now REMOVE kyc, kycSkippedAt, profilePhoto, photoOffer, verificationPhotoKey, activation, backgroundCheck, serviceState, serviceCountyFips, serviceCountyName, credentialsSkippedAt, complaints, lowestMechanicStars, hourlyRate",
     "--expression-attribute-values", json.dumps({":now": {"S": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()}}))  # simulate a fresh sign-up
 creds = aws("dynamodb", "query", "--table-name", f"CarsidoMechanicCredential_{ENV}", "--key-condition-expression", "mechanicUserId = :m",
             "--expression-attribute-values", json.dumps({":m": {"S": ME}}))["Items"]
@@ -83,16 +83,39 @@ ok("county not in state (Harris TX for CA) -> 400", s == 400, (s, r))
 s, r = post("set-service-area", state="CA", countyFips="06075")
 ob = r.get("onboarding", {})
 ok("set-service-area CA / San Francisco -> 200", s == 200 and ob.get("serviceState") == "CA" and ob["serviceCounty"]["name"].startswith("San Francisco"), r)
-ok("activation spot RESERVED at sign-up (license state: earned at verified license)", (ob.get("activation") or {}).get("status") == "reserved"
+ok("no ID check yet -> NO bonus spot reserved", ob.get("activation") is None and ob["kyc"]["status"] == "not_started", (ob.get("activation"), ob.get("kyc")))
+ok("no ID check yet -> no job classes open (identity_check)", ob.get("eligibleClasses") == [] and ob["blocked"]["tow"]["reason"] == "identity_check", ob.get("blocked"))
+
+# ── identity check through the shared KYC engine ──
+s_, r = post("photo-upload-url", contentType="image/jpeg")
+ok("profile photo refused before the ID check", s_ == 409 and r.get("error") == "identity_not_verified", r)
+s_, r = post("kyc-start")
+ok("kyc-start creates a real KYC session (ZoooomKycStart)", s_ == 200 and r.get("verificationId"), r)
+VID = r.get("verificationId")
+s_, r = post("kyc-upload", verificationId="not-mine", type="DL_FRONT", dataBase64="x" * 2000)
+ok("upload to someone else's session refused", s_ == 409, r)
+s_, r = post("kyc-run", verificationId=VID)
+ok("kyc-run with nothing uploaded -> missing steps (ZoooomKycRun reached)", s_ == 400 and r.get("error") == "missing_steps", r)
+s_, r = post("kyc-liveness", verificationId=VID)
+ok("liveness session opens (Rekognition, via ZoooomKycRun)", s_ == 200 and r.get("livenessSessionId"), r)
+s_, r = post("kyc-skip")
+ok("skip is allowed; view says skipped", s_ == 200 and r["onboarding"]["kyc"]["status"] in ("skipped", "started"), r.get("onboarding", {}).get("kyc"))
+# A live face scan cannot be automated: record the VERIFIED result the way kyc-run does.
+aws("dynamodb", "update-item", "--table-name", f"CarsidoMechanicProfile_{ENV}", "--key", json.dumps({"mechanicUserId": {"S": ME}}),
+    "--update-expression", "SET kyc = :k", "--expression-attribute-values", json.dumps({":k": {"M": {"status": {"S": "VERIFIED"}, "verificationId": {"S": VID},
+    "name": {"M": {"first": {"S": "E2E"}, "last": {"S": "MECHANIC"}}}, "verifiedAt": {"S": "2026-12-24T00:00:00Z"}}}}))
+s_, r = post("onboarding")
+ob = r["onboarding"]
+ok("ID verified -> $20 spot RESERVED (license state: earned at verified license)", (ob.get("activation") or {}).get("status") == "reserved"
    and ob["activation"]["howToEarn"] == "license_verified", ob.get("activation"))
-ok("no background check yet -> no job classes open", ob.get("eligibleClasses") == [] and ob["blocked"]["tow"]["reason"] == "background_check", ob.get("blocked"))
+ok("ID verified, no background check -> still no job classes", ob.get("eligibleClasses") == [] and ob["blocked"]["tow"]["reason"] == "background_check", ob.get("blocked"))
 ok("badges: 'Not ASE certified yet' shown", any(b["id"] == "not_ase_yet" for b in ob.get("badges", [])), ob.get("badges"))
 ok("level New", ob.get("level", {}).get("id") == "new", ob.get("level"))
 rw = ddb_get(f"ZoooomMechanicReward_{ENV}", {"rewardId": {"S": f"mobile_activation#{ME}"}})
 ok("reward row HELD (no Slack yet), $20, keyed to the mechanic", rw and rw["status"]["S"] == "HELD" and rw["amountUsd"]["N"] == "20", rw)
 s, plans = http("GET", "/MechanicPlans", auth=False)
 ok("website counter dropped by one", plans["activationOffer"]["spotsLeft"] == spots0 - 1, (spots0, plans["activationOffer"]))
-s, r = post("set-service-area", state="CA", countyFips="06075")
+s, r = post("onboarding")
 s, plans = http("GET", "/MechanicPlans", auth=False)
 ok("calling set-service-area again does not take a second spot", plans["activationOffer"]["spotsLeft"] == spots0 - 1, plans["activationOffer"])
 
@@ -125,14 +148,19 @@ s, r = post("add-credential", type="state_repair_registration", number="ARD-E2E-
 ok("license without a file refused", s == 400, r)
 s, r = post("add-credential", type="teleporter_license")
 ok("unknown credential type refused", s == 400, r)
-s, r = post("add-credential", type="state_repair_registration", number="ARD-E2E-123", expiresAt="2028-06-30", fileKeys=[up["fileKey"]])
+s, r = post("add-credential", type="state_repair_registration", number="ARD-E2E-123", expiresAt="2028-06-30", holderName="E2E Mechanic", fileKeys=[up["fileKey"]])
 ok("BAR ARD added -> SUBMITTED (not counted until staff verify)", s == 201 and r["credential"]["status"] == "submitted", r)
 cred_id = r.get("credential", {}).get("credentialId")
 ob = r.get("onboarding", {})
 ok("submitted license opens nothing", "repair" not in ob.get("eligibleClasses", []), ob.get("eligibleClasses"))
-s, r = post("add-credential", type="ase", number="ASE-E2E", expiresAt="2029-01-01", aseAreas=["A5", "A8", "ZZ"], fileKeys=[up["fileKey"]])
-ok("ASE added with areas (unknown area dropped)", s == 201 and r["credential"]["aseAreas"] == ["A5", "A8"], r)
+s, r = post("add-credential", type="ase", number="ASE-E2E", expiresAt="2029-01-01", aseAreas=["A5", "A8", "ZZ"], holderName="E. Mechanic", fileKeys=[up["fileKey"]])
+ok("ASE added with areas (unknown area dropped); 'E. Mechanic' matches the ID by initial", s == 201 and r["credential"]["aseAreas"] == ["A5", "A8"] and r["credential"]["nameMatch"] is True, r)
 ase_id = r.get("credential", {}).get("credentialId")
+s, r = post("add-credential", type="epa609", number="EPA-E2E", holderName="John Doe", fileKeys=[up["fileKey"]])
+ok("credential in someone else's name is flagged (nameMatch false)", s == 201 and r["credential"]["nameMatch"] is False, r)
+other_id = r.get("credential", {}).get("credentialId")
+s, r = post("add-credential", type="tow_license", number="T1", fileKeys=[up["fileKey"]])
+ok("holder name is required", s == 400 and "holderName" in json.dumps(r), r)
 
 # ── 6. background check (FCRA consent, staff/vendor result) ─────────────────
 s, r = post("background-consent", signedName="E2E Mechanic", disclosureVersion="fcra-2026-12", agree=False)
@@ -147,7 +175,7 @@ ok("activation still reserved, waiting for the verified license", (r.get("activa
 
 # ── 7. staff review ─────────────────────────────────────────────────────────
 q = invoke({"action": "staff-credential-queue"})
-ok("both credentials in the staff review queue", sum(1 for c in q.get("pending", []) if c["mechanicUserId"] == ME) == 2, q)
+ok("all three credentials in the staff review queue", sum(1 for c in q.get("pending", []) if c["mechanicUserId"] == ME) == 3, q)
 fu = invoke({"action": "staff-credential-file-url", "fileKey": up["fileKey"]})
 with urllib.request.urlopen(fu["url"]) as rr: ok("staff can open the file by 5-minute link", rr.status == 200 and rr.read().startswith(b"%PDF"))
 try:
@@ -155,6 +183,15 @@ try:
     ok("file is NOT public", False)
 except urllib.error.HTTPError as e:
     ok("file is NOT public (403 without a signed link)", e.code == 403, e.code)
+r = invoke({"action": "staff-review-credential", "mechanicUserId": ME, "credentialId": other_id, "decision": "verified", "by": "staff:e2e"})
+ok("staff cannot verify a credential whose name does not match the ID", r.get("error") == "name_mismatch", r)
+r = invoke({"action": "staff-review-credential", "mechanicUserId": ME, "credentialId": other_id, "decision": "verified", "by": "staff:e2e", "overrideNameMatch": True, "note": "e2e: legal name change on file"})
+ok("...unless they override with a note", r.get("ok") is True, r)
+q2 = invoke({"action": "staff-credential-queue"})
+mine_q = [c for c in q2.get("pending", []) if c["mechanicUserId"] == ME]
+ok("staff queue shows the verified ID name next to each credential", mine_q and mine_q[0]["owner"]["idName"] == {"first": "E2E", "last": "MECHANIC"}, mine_q[:1])
+s_, r_ = post("remove-credential", credentialId=other_id)
+ok("mechanic can remove a credential (keeps the A/C check below honest)", s_ == 200, r_)
 r = invoke({"action": "staff-review-credential", "mechanicUserId": ME, "credentialId": ase_id, "decision": "rejected", "by": "staff:e2e"})
 ok("reject without a reason refused", "error" in r, r)
 r = invoke({"action": "staff-review-credential", "mechanicUserId": ME, "credentialId": ase_id, "decision": "verified", "by": "staff:e2e", "lookupChecked": "https://www.ase.com/"})
@@ -175,6 +212,22 @@ ok("GET settings: badges ASE (A5,A8) + BAR registered + background checked; no '
 ok("GET settings: activation earned, profile carries level + classes", (ob.get("activation") or {}).get("status") == "earned" and g["profile"]["level"] == "verified" and "repair" in g["profile"]["eligibleClasses"], (ob.get("activation"), g.get("profile", {}).get("level")))
 ok("mechanic view never exposes file keys", "fileKeys" not in json.dumps(ob.get("credentials")), ob.get("credentials"))
 
+# ── 7b. profile photo: checked against the ID face ──────────────────────────
+import struct, zlib
+def png(w=64, h=64):
+    raw = b"".join(b"\x00" + b"\x80\x90\xa0" * w for _ in range(h))
+    ch = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + ch(b"IDAT", zlib.compress(raw)) + ch(b"IEND", b"")
+s, pu = post("photo-upload-url", contentType="image/png")
+ok("photo upload URL after the ID check", s == 200 and pu["fileKey"].startswith(f"photo/{ME}/"), pu)
+with urllib.request.urlopen(urllib.request.Request(pu["uploadUrl"], data=png(), method="PUT", headers={"Content-Type": "image/png"})) as rr: pass
+s, r = post("photo-submit", fileKey=pu["fileKey"], source="upload")
+ok("a photo with no face is refused (Rekognition checked it)", s == 200 and r["profilePhoto"] == {"status": "rejected", "reason": "no_face"}, r)
+s, r = post("photo-submit", fileKey=f"photo/someone-else/x.png", source="upload")
+ok("someone else's photo key refused", s == 400, r)
+s, r = post("photo-use-verification", accept=True)
+ok("no verification photo kept (no real liveness in e2e) -> clear 409", s == 409 and r.get("error") == "no_verification_photo", r)
+
 # ── 8. matching respects the state-law gate ─────────────────────────────────
 from datetime import datetime, timedelta, timezone
 start = (datetime.now(timezone.utc) + timedelta(days=1)).replace(hour=18, minute=0, second=0, microsecond=0)
@@ -191,7 +244,8 @@ ok("brakes job: NOT blocked by the state gate any more", not rej or rej[0]["reas
 # ── 9. throwaway profiles: forfeit + first-paid-job paths ───────────────────
 def fake(id_, state, extra=None):
     item = {"mechanicUserId": {"S": id_}, "masterMechanicId": {"S": "e2e-fake-shop"}, "joinedAt": {"S": datetime.now(timezone.utc).isoformat()},
-            "standing": {"S": "active"}, "takingJobs": {"BOOL": False}, "serviceState": {"S": state}, "contactName": {"S": "E2E Fake"}}
+            "standing": {"S": "active"}, "takingJobs": {"BOOL": False}, "serviceState": {"S": state}, "contactName": {"S": "E2E Fake"},
+            "kyc": {"M": {"status": {"S": "VERIFIED"}, "name": {"M": {"first": {"S": "E2E"}, "last": {"S": "FAKE"}}}}}}
     item.update(extra or {})
     aws("dynamodb", "put-item", "--table-name", f"CarsidoMechanicProfile_{ENV}", "--item", json.dumps(item))
 F1, F2 = f"e2e-onb-forfeit-{uuid.uuid4().hex[:6]}", f"e2e-onb-firstjob-{uuid.uuid4().hex[:6]}"

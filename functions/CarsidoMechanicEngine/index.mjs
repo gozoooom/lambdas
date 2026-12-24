@@ -19,6 +19,10 @@
  *        | background-consent {signedName, disclosureVersion, agree}   FCRA authorization
  *        | local-pricing {countyFips? | state?}   local average + default prices (MECHANIC ONLY)
  *        | set-hourly-rate {hourlyRate|null}      own rate; answer says % above/below local
+ *        IDENTITY (identity.mjs; the same KYC as buyers/sellers, via ZoooomKyc*):
+ *        | kyc-start | kyc-upload {verificationId, type: DL_FRONT|DL_BACK|SELFIE, contentType, dataBase64}
+ *        | kyc-liveness {verificationId} -> {livenessSessionId, region} | kyc-run {verificationId} | kyc-skip
+ *        | photo-use-verification {accept} | photo-upload-url {contentType} | photo-submit {fileKey, source}
  *   GET  /MechanicCalendar?m=&t=             PUBLIC, token-checked. The mechanic's Carsido jobs as an
  *                                            iCal feed their own calendar app subscribes to.
  *   GET  /MechanicJobs?masterMechanicId=&from=&to=   COGNITO. My open offers + my jobs.
@@ -75,6 +79,7 @@ import { makeRatings } from "./ratingsStore.mjs";
 import { deriveStats, ratingView } from "./ratings.mjs";
 import { validateBookingRequest } from "./jobs.mjs";
 import { makeOnboarding } from "./onboardingStore.mjs";
+import { makeIdentity } from "./identity.mjs";
 import { county as countyRow, countiesInState, defaultRate, servicePrice, compareToLocal, countyData } from "./pricing.mjs";
 
 const REGION = process.env.AWS_REGION || "us-west-2";
@@ -343,7 +348,7 @@ async function settings(event, context, T, now) {
       capabilityCatalog: [...new Set(Object.values(services.value).map((s) => s.capability))].sort(),
       calendars: p ? (await calendarsFor(T).list(caller.userId)).map(calendarView) : [],
       calendarFeed: p?.calendarFeedToken ? feedLinks(event, caller.userId, p.calendarFeedToken) : null,
-      onboarding: p ? await onboardingFor(T).view(caller.userId, now) : null,
+      onboarding: p ? await obView(T, caller.userId, now) : null,
     });
   }
 
@@ -454,22 +459,22 @@ async function settings(event, context, T, now) {
       if (fips && !c) return reply(400, { error: "unknown_county" });
       const r = await ob.setServiceArea(p0, { state: str(body.state, 2)?.toUpperCase(), countyFips: fips, countyName: c?.name }, { name, email: caller.email }, now);
       if (r.http !== 200) return reply(r.http, r);
-      return reply(200, { onboarding: await ob.view(caller.userId, now) });
+      return reply(200, { onboarding: await obView(T, caller.userId, now) });
     }
     const p0 = await getProfile(T, caller.userId);
     if (!p0 && action !== "local-pricing") return reply(409, { error: "finish_setup_first", missing: ["serviceState"] });
     let r;
-    if (action === "onboarding") return reply(200, { onboarding: await ob.view(caller.userId, now) });
+    if (action === "onboarding") return reply(200, { onboarding: await obView(T, caller.userId, now) });
     if (action === "credential-upload-url") r = await ob.uploadUrl(caller.userId, str(body.contentType, 40));
     else if (action === "add-credential") {
       r = await ob.addCredential(p0, body, now);
-      if (r.http === 201) r.onboarding = await ob.view(caller.userId, now);
+      if (r.http === 201) r.onboarding = await obView(T, caller.userId, now);
     } else if (action === "remove-credential") {
       r = await ob.removeCredential(caller.userId, str(body.credentialId, 80));
-      if (r.http === 200) r.onboarding = await ob.view(caller.userId, now);
+      if (r.http === 200) r.onboarding = await obView(T, caller.userId, now);
     } else if (action === "skip-credentials") {
       r = await ob.skipCredentials(caller.userId, now);
-      r.onboarding = await ob.view(caller.userId, now);
+      r.onboarding = await obView(T, caller.userId, now);
     } else if (action === "background-consent") {
       r = await ob.backgroundConsent(p0, body, now);
     } else if (action === "local-pricing") {
@@ -482,6 +487,25 @@ async function settings(event, context, T, now) {
       await upsertProfile(T, caller, masterMechanicId, { hourlyRate: rate === null ? null : Math.round(rate) }, now);
       r = await localPricing(T, { fips: p0.serviceCountyFips, myRate: rate });
     }
+    const { http = 200, ...rest } = r;
+    return reply(http, rest);
+  }
+
+  // ── identity check (KYC through ZoooomKyc*) + profile photo ──
+  if (["kyc-start", "kyc-upload", "kyc-liveness", "kyc-run", "kyc-skip", "photo-use-verification", "photo-upload-url", "photo-submit"].includes(action)) {
+    const p0 = await getProfile(T, caller.userId);
+    if (!p0) return reply(409, { error: "finish_setup_first", missing: ["serviceState"] });
+    const id = identityFor(T);
+    let r;
+    if (action === "kyc-start") r = await id.start(p0, now);
+    else if (action === "kyc-upload") r = await id.upload(p0, body);
+    else if (action === "kyc-liveness") r = await id.liveness(p0, body);
+    else if (action === "kyc-run") r = await id.run(p0, body, now);
+    else if (action === "kyc-skip") r = await id.skip(p0, now);
+    else if (action === "photo-use-verification") r = await id.useVerificationPhoto(p0, body.accept === true, now);
+    else if (action === "photo-upload-url") r = await id.photoUploadUrl(p0, str(body.contentType, 40));
+    else r = await id.photoSubmit(p0, body, now);
+    if (["kyc-run", "kyc-skip", "photo-use-verification", "photo-submit"].includes(action) && (r.http || 200) < 300) r.onboarding = await obView(T, caller.userId, now);
     const { http = 200, ...rest } = r;
     return reply(http, rest);
   }
@@ -503,7 +527,8 @@ async function settings(event, context, T, now) {
 
   return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan", "register-device", "unregister-device", "add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link", "connect-google",
     "set-service-area", "credential-upload-url", "add-credential", "remove-credential", "skip-credentials", "background-consent",
-    "onboarding", "local-pricing", "set-hourly-rate"] });
+    "onboarding", "local-pricing", "set-hourly-rate", "kyc-start", "kyc-upload", "kyc-liveness", "kyc-run", "kyc-skip",
+    "photo-use-verification", "photo-upload-url", "photo-submit"] });
 }
 
 // ── HTTP: /MechanicCalendar (public, token-checked) ─────────────────────────
@@ -583,6 +608,12 @@ function onboardingFor(T) {
   return makeOnboarding({ ddb, T, loadAll: (keys) => loadAll(ddb, T.config, keys), getProfile: (id) => getProfile(T, id),
     cmd: { GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand, DeleteCommand } });
 }
+
+function identityFor(T) {
+  return makeIdentity({ ddb, T, loadAll: (keys) => loadAll(ddb, T.config, keys), getProfile: (id) => getProfile(T, id),
+    refresh: (id, now) => onboardingFor(T).refresh(id, now), cmd: { GetCommand, QueryCommand, UpdateCommand } });
+}
+const obView = (T, id, now) => onboardingFor(T).view(id, now, (k) => identityFor(T).photoUrl(k));
 
 function ratingsFor(T) {
   return makeRatings({ ddb, T, loadRatingsConfig: () => loadConfig(ddb, T.config, "ratings"),
@@ -715,7 +746,13 @@ async function direct(event, T, now, context) {
     case "staff-clear-complaint":
       return onboardingFor(T).staffComplaint(event, now, { clear: true });
     case "onboarding-view":
-      return onboardingFor(T).view(str(event.mechanicUserId, 80), now);
+      return obView(T, str(event.mechanicUserId, 80), now);
+    case "staff-review-photo":
+      return identityFor(T).staffReviewPhoto(event, now);
+    case "staff-photo-url": {
+      const p = await getProfile(T, str(event.mechanicUserId, 80));
+      return { url: await identityFor(T).photoUrl(p?.profilePhoto?.key || p?.photoOffer?.key || null) };
+    }
     case "sweep-onboarding":
       return onboardingFor(T).sweep(now);
     default:

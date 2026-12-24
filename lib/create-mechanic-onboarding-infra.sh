@@ -17,7 +17,7 @@
 #                                    PRIVATE license/certificate files. Public access blocked,
 #                                    TLS only, SSE-S3, versioned. Uploads by 10-minute presigned PUT;
 #                                    staff read by 5-minute presigned GET. Never a shareable link.
-#   IAM inline policy CarsidoMechanicCredentials-{env} on basic-user-role: that bucket only.
+#   IAM: see lib/create-mechanic-engine-role.sh (the engine's own least-privilege role).
 #   EventBridge CarsidoMechanicOnboardingSweep-{Env}: daily, forfeits activation spots not earned
 #                                    in time and expires lapsed credentials.
 set -euo pipefail
@@ -70,9 +70,8 @@ aws s3api put-bucket-cors --bucket "$BUCKET" --cors-configuration \
   "{\"CORSRules\":[{\"AllowedOrigins\":[$ORIGINS],\"AllowedMethods\":[\"PUT\"],\"AllowedHeaders\":[\"content-type\"],\"MaxAgeSeconds\":600}]}"
 echo "✓ bucket locked down (private, TLS-only, encrypted, versioned, CORS PUT from the $ENV mechanic web only)"
 
-aws iam put-role-policy --role-name "$ROLE" --policy-name "CarsidoMechanicCredentials-${ENV}" --policy-document \
-  "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\",\"s3:GetObject\",\"s3:DeleteObject\"],\"Resource\":\"arn:aws:s3:::$BUCKET/cred/*\"}]}"
-echo "✓ role policy CarsidoMechanicCredentials-${ENV}"
+# Permissions live on the engine's own role: lib/create-mechanic-engine-role.sh (the shared
+# basic-user-role hit the 10 KB inline-policy cap on Dec 23 2026).
 
 aws lambda get-alias --function-name $FN --name $ALIAS --region $REGION >/dev/null || { echo "ABORT: $FN:$ALIAS missing"; exit 1; }
 aws events put-rule --name "$RULE" --schedule-expression "cron(15 10 * * ? *)" --state ENABLED --region $REGION \

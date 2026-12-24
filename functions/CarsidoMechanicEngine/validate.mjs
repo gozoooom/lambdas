@@ -102,6 +102,13 @@ export function validateConfig(key, v) {
       if (t.attestation) need(typeof t.text === "string" && t.text.length > 20, `types.${k}.text: the statement they sign`);
       if (t.needsAreas) need(Array.isArray(t.areas) && t.areas.length, `types.${k}.areas required`);
     }
+  } else if (key === "identity") {
+    need(Array.isArray(v.requiredForClasses) && v.requiredForClasses.every((c) => CLASSES.includes(c)), "requiredForClasses: service classes");
+    need(["buyer", "full"].includes(v.kycFlowType), 'kycFlowType: "buyer" (DL + selfie)');
+    const ph = v.photo || {};
+    need(ph.passSimilarity >= 80 && ph.passSimilarity <= 99, "photo.passSimilarity 80-99");
+    need(ph.reviewSimilarity >= 50 && ph.reviewSimilarity < ph.passSimilarity, "photo.reviewSimilarity 50 to < passSimilarity");
+    need(pos(ph.maxMb) && ph.maxMb <= 15, "photo.maxMb 1-15");
   } else if (key === "levels") {
     need(Array.isArray(v.order) && v.order.length >= 2, "order: at least 2 levels");
     for (const id of v.order || []) need(v.defs?.[id]?.label, `defs.${id}.label required`);

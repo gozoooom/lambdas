@@ -32,7 +32,7 @@ for f in "$DIR"/*.mjs; do [ -e "$f" ] && node --check "$f"; done
 
 # 3) Zip + update $LATEST.
 TMP=$(mktemp -d); ZIP="$TMP/deploy.zip"
-( cd "$DIR" && zip -q -r "$ZIP" . -x '*.zip' 'node_modules/*' 'test.mjs' )
+( cd "$DIR" && zip -q -r "$ZIP" . -x '*.zip' 'node_modules/*' 'test.mjs' 'test.*.mjs' )
 echo "→ deploying $NAME to \$LATEST (dev) ..."
 aws lambda update-function-code --function-name "$NAME" --zip-file "fileb://$ZIP" --region "$REGION" \
   --query '{Status:LastUpdateStatus,CodeSize:CodeSize}' --output json

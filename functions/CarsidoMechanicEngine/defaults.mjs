@@ -12,6 +12,8 @@
  * The numbers below are SAMPLES so dev can be exercised end to end; `sample:true`
  * makes every API response say so, and the app shows "price not final".
  */
+import { PAYMENTS_DEFAULT } from "./payments.mjs";
+
 export const DEFAULT_CONFIG = {
   plans: {
     sample: true,
@@ -344,6 +346,8 @@ export const DEFAULT_CONFIG = {
   // Live location: the customer sees the mechanic from visibleMinutesBefore the start until
   // arrival; positions expire after positionTtlMinutes and are never kept after the job.
   liveLocation: { visibleMinutesBefore: 20, positionTtlMinutes: 120 },
+  // Round 3 payments (backend A): Stripe Connect direct charges. Seeded OFF; dev enables it (payments.mjs).
+  payments: PAYMENTS_DEFAULT,
 
   // ── SERVICE COVERAGE (user, Dec 23 2026) ─────────────────────────────────
   // Where the CONSUMER mobile-mechanic service is shown. The mechanic app is live

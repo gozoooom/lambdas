@@ -1,5 +1,6 @@
 /** Config validation: pure, no SDK, so it is unit-tested. */
 import { validateCoverage } from "./coverage.mjs";
+import { validatePayments } from "./payments.mjs";
 // ── validation: a typo in a price must be refused, not published ─────────────
 const RANK_KEYS = ["preferred", "earliestArrival", "extraDrive", "serviceHistory", "serviceSkill",
   "rating", "onTimeRate", "replyRate", "fairShare", "proTieBreaker"];
@@ -180,6 +181,8 @@ export function validateConfig(key, v) {
   } else if (key === "liveLocation") {
     need(Number.isInteger(v.visibleMinutesBefore) && v.visibleMinutesBefore >= 0 && v.visibleMinutesBefore <= 120, "visibleMinutesBefore 0-120");
     need(Number.isInteger(v.positionTtlMinutes) && v.positionTtlMinutes >= 10 && v.positionTtlMinutes <= 720, "positionTtlMinutes 10-720");
+  } else if (key === "payments") {
+    e.push(...validatePayments(v)); // Round 3 payments (backend A): rules in payments.mjs
   } else if (key === "serviceCoverage") {
     e.push(...validateCoverage(v)); // rules in coverage.mjs (one state region OR metros + one rest)
   } else {

@@ -54,6 +54,16 @@
  *                      windowEnd, reason} | accept-reschedule | decline-reschedule {jobId, proposalId, reason?}
  *                      | no-show {jobId} | findings-upload-url {jobId, contentType} | record-findings {jobId, notes,
  *                      codes[], photoKeys[]};  send-quote takes diagnosticFeeCredit;  GET adds standing
+ *   ROUND 3, backend A (Dec 24 2026, DEV, Stripe TEST; payments.mjs rules, paymentsStore.mjs I/O, stripeClient.mjs):
+ *   GET|POST /ServicePayments   CUSTOMER COGNITO. setup-intent | cards | set-default {paymentMethodId} | remove {id}
+ *                     | retry {requestId} | payment-action {requestId, kind?}.  /ServiceRequests detail adds bill + payment;
+ *                     submit / accept-quote -> 402 card_required without a saved card (payments.requireCardToSubmit)
+ *   /MechanicSettings  connect-onboarding-link {returnUrl, refreshUrl} | connect-status (Stripe Connect Express)
+ *   /MechanicJobs      accept-offer / send-quote -> 409 payments_not_set_up unless Connect chargesEnabled
+ *   POST /StripeConnectWebhook  PUBLIC, Stripe-signature verified (connected-account events)
+ *   GET  /MechanicConnectReturn?r=return|refresh  PUBLIC. 302 -> carsidomechanic-<env>://stripe-connect/<r>
+ *   Direct: payments-refund {requestId, amount?, note, by} | payments-get | payments-late-fee-quote
+ *           | payments-charge-late-fee {requestId, reason} | payments-dev-fixture (DEV + test mode only)
  *
  * DIRECT INVOKE ONLY (IAM; no gateway route, so no customer or mechanic can reach these):
  *   {action:"match", request}                          rank mechanics for a booking request
@@ -123,6 +133,11 @@ import { customerCaller } from "./customerAuth.mjs";
 import { makeServiceRequests } from "./serviceRequestsStore.mjs";
 import { makeEmailer } from "./serviceEmail.mjs";
 import { makeExtras } from "./serviceExtras.mjs";
+import { makePayments } from "./paymentsStore.mjs";
+import { connectReturnTarget } from "./payments.mjs";
+import { makeStripe } from "./stripeClient.mjs";
+import { makePaymentEmailer } from "./paymentEmail.mjs";
+import { quoteIdFor } from "./serviceRequestsStore.mjs";
 import { formatLocalTime } from "./push.mjs";
 import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
@@ -152,6 +167,7 @@ const tables = (context) => {
     serviceRecord: `ZoooomServiceRecord${s}`,
     vehicle: `ZoooomVehicle${s}`,
     user: `ZoooomUser${s}`,
+    payment: `CarsidoServicePayment${s}`, // Round 3 payments (backend A)
     // Round 3, backend B (Dec 24 2026)
     offense: `CarsidoServiceOffense${s}`,
     location: `CarsidoMechanicLocation${s}`,
@@ -526,6 +542,8 @@ async function settings(event, context, T, now) {
       calendars: p ? (await calendarsFor(T).list(caller.userId)).map(calendarView) : [],
       calendarFeed: p?.calendarFeedToken ? feedLinks(event, caller.userId, p.calendarFeedToken) : null,
       onboarding: p ? await obView(T, caller.userId, now) : null,
+      payments: p?.stripeConnect ? { connected: true, chargesEnabled: !!p.stripeConnect.chargesEnabled, payoutsEnabled: !!p.stripeConnect.payoutsEnabled,
+        detailsSubmitted: !!p.stripeConnect.detailsSubmitted, requirementsDue: p.stripeConnect.requirementsDue || [] } : { connected: false, chargesEnabled: false },
     });
   }
 
@@ -534,6 +552,14 @@ async function settings(event, context, T, now) {
 
   if (action === "set-location-sharing") {
     const { http = 200, ...rest } = await extrasFor(T).live.setSharing(caller.userId, body, now);
+    return reply(http, rest);
+  }
+
+  // Round 3 payments (backend A): Stripe Connect Express onboarding + status (paymentsStore.mjs).
+  if (action === "connect-onboarding-link" || action === "connect-status") {
+    const p0 = await getProfile(T, caller.userId);
+    if (!p0) return reply(409, { error: "finish_setup_first", missing: ["serviceState"] });
+    const { http = 200, ...rest } = await paymentsFor(T).mechanicSettings(action, p0, { returnUrl: str(body.returnUrl, 500), refreshUrl: str(body.refreshUrl, 500) });
     return reply(http, rest);
   }
 
@@ -736,6 +762,10 @@ async function runMatch(T, request, now, onlyProfile = null) {
   // Candidates: mechanics taking jobs and in good standing. A Scan is fine at today's
   // size; add a geohash GSI before this table reaches the thousands.
   const profiles = onlyProfile ? [onlyProfile] : [];
+  // Round 3 payments: with payments.requireConnectToAccept, only mechanics whose Connect account can take charges.
+  const pay = paymentsFor(T);
+  const needPay = await pay.connectRequired().catch(() => false);
+  if (needPay && onlyProfile && !pay.chargesEnabled(onlyProfile)) return { matches: [], rejected: [{ mechanicUserId: onlyProfile.mechanicUserId, reason: "payments_not_set_up" }] };
   let ExclusiveStartKey;
   if (!onlyProfile) do {
     const r = await ddb.send(new ScanCommand({
@@ -745,7 +775,7 @@ async function runMatch(T, request, now, onlyProfile = null) {
       ExclusiveStartKey,
     }));
     // Round 3: only mechanics who may take jobs (location sharing on, not paused) get offers or quote invites.
-    profiles.push(...(r.Items || []).filter((p) => !extrasFor(T).takeJobsGate(p)));
+    profiles.push(...(r.Items || []).filter((p) => !extrasFor(T).takeJobsGate(p) && (!needPay || pay.chargesEnabled(p))));
     ExclusiveStartKey = r.LastEvaluatedKey;
   } while (ExclusiveStartKey);
 
@@ -896,10 +926,50 @@ function extrasFor(T) {
   return x;
 }
 
+// ── Round 3, backend A: payments (Stripe Connect DIRECT charges; payments.mjs + paymentsStore.mjs) ──
+const secretCache = new Map();
+async function secretValue(name) {
+  const hit = secretCache.get(name);
+  if (hit && Date.now() - hit.at < 300000) return hit.v;
+  const v = (await secrets.send(new GetSecretValueCommand({ SecretId: name }))).SecretString;
+  secretCache.set(name, { v, at: Date.now() });
+  return v;
+}
+function paymentsFor(T) {
+  return makePayments({
+    ddb, T, cmd: { GetCommand, PutCommand, UpdateCommand, QueryCommand, DeleteCommand },
+    loadAll: (keys) => loadAll(ddb, T.config, keys), getProfile: (id) => getProfile(T, id),
+    stripeFor: (mode) => makeStripe({ env: T.env, mode, secretFor: secretValue }), secretFor: secretValue,
+    sendEmail: makePaymentEmailer({ ses, SendEmailCommand, env: T.env }), lookupZip, quoteIdFor,
+    notifyCustomer: (id, kind, data) => extrasFor(T).notifyCustomer(id, kind, data),
+  });
+}
+/** Booking -> bill on the booked mechanic's account; completion -> the ONE direct charge. After the existing hooks. */
+function withPayments(T, h) {
+  return {
+    ...h,
+    async onBooked(row, job, now) {
+      if (h.onBooked) await h.onBooked(row, job, now);
+      if (row.kind === "service") await paymentsFor(T).onBooked(row, job, now).catch((e) => console.warn("payments.onBooked", e.code || e.message));
+    },
+    async onServiceJobCompleted(job, now) {
+      if (h.onServiceJobCompleted) await h.onServiceJobCompleted(job, now);
+      if (job.kind === "service") await paymentsFor(T).chargeOnComplete(job, now).catch((e) => console.warn("payments.chargeOnComplete", e.code || e.message));
+    },
+  };
+}
+async function stripeWebhook(event, T, now) {
+  if (event.httpMethod !== "POST") return reply(405, { error: "method_not_allowed" });
+  const raw = event.isBase64Encoded ? Buffer.from(event.body || "", "base64").toString("utf8") : (event.body || "");
+  const { http = 200, ...rest } = await paymentsFor(T).webhook(event.headers || {}, raw, now);
+  return reply(http, rest);
+}
+
 async function serviceHttp(event, context, T, now, path) {
   if (path.endsWith("/ServicePricePreview")) {
     if (event.httpMethod !== "POST") return reply(405, { error: "method_not_allowed" });
     const { http = 200, ...rest } = await serviceFor(T).pricePreview(null, JSON.parse(event.body || "{}"), now);
+    if (http === 200 && rest.mode === "instant") rest.bill = await paymentsFor(T).previewBill(rest, now).catch(() => null);
     return reply(http, rest);
   }
   const caller = customerCaller(event, context);
@@ -910,16 +980,29 @@ async function serviceHttp(event, context, T, now, path) {
     const { http = 200, ...rest } = await extrasFor(T).webPush.http(event.httpMethod, caller, body, now);
     return reply(http, rest);
   }
+  const pay = paymentsFor(T);
+  if (path.endsWith("/ServicePayments")) {
+    const { http = 200, ...rest } = await pay.customerHttp(event.httpMethod, caller, body);
+    return reply(http, rest);
+  }
+  if (!path.endsWith("/ServiceVoucher") && event.httpMethod === "POST") {
+    const gate = await pay.customerGate(str(body.action, 40), caller); // card_required for submit / accept-quote
+    if (gate) { const { http, ...e } = gate; return reply(http, e); }
+  }
   const r = path.endsWith("/ServiceVoucher")
     ? await svc.voucherHttp(event.httpMethod, caller, body, now)
     : await svc.customerHttp(event.httpMethod, caller, event.queryStringParameters || {}, body, now);
   const { http = 200, ...rest } = r;
+  if (!path.endsWith("/ServiceVoucher")) {
+    if (rest.request?.requestId) rest.request = await pay.decorateDetail(rest.request, caller.userId, now).catch((e) => { console.warn("payments.decorate", e.message); return rest.request; });
+    if (http === 200 && rest.mode === "instant" && str(body.action, 40) === "price-preview") rest.bill = await pay.previewBill(rest, now).catch(() => null);
+  }
   return reply(http, rest);
 }
 
 function dispatcherFor(T) {
   return makeDispatch({
-    hooks: serviceFor(T).hooks,
+    hooks: withPayments(T, serviceFor(T).hooks),
     ddb, T,
     loadAll: (keys) => loadAll(ddb, T.config, keys),
     matchFor: (request, now, profile) => runMatch(T, request, now, profile || null),
@@ -961,8 +1044,11 @@ async function mechanicJobs(event, context, T, now) {
   const action = str(body.action, 40);
   // Round 3: paused for offenses / location sharing off -> cannot take jobs.
   if (action === "accept-offer" || action === "send-quote") {
-    const gate = extrasFor(T).takeJobsGate(await getProfile(T, caller.userId));
+    const me = await getProfile(T, caller.userId);
+    const gate = extrasFor(T).takeJobsGate(me);
     if (gate) return reply(gate === "mechanic_paused" ? 403 : 409, { error: gate });
+    const payGate = await paymentsFor(T).mechanicGate(me); // payments_not_set_up (Connect charges not enabled)
+    if (payGate) { const { http, ...e } = payGate; return reply(http, e); }
   }
   if (["post-location", "propose-reschedule", "accept-reschedule", "decline-reschedule", "no-show", "findings-upload-url", "record-findings"].includes(action)) {
     const x = extrasFor(T);
@@ -981,6 +1067,7 @@ async function mechanicJobs(event, context, T, now) {
     const r = await svc.mechanicAction(action, caller.userId, body, now);
     await svc.flush();
     const { http = 200, ...rest } = r;
+    if (action === "send-quote" && http < 300 && !rest.idempotent) await paymentsFor(T).onQuoteSent(str(body.requestId, 80), caller.userId, now).catch((e) => console.warn("payments.onQuoteSent", e.code || e.message));
     return reply(http, rest);
   }
   const id = str(body.requestId || body.jobId, 80);
@@ -1106,6 +1193,18 @@ async function direct(event, T, now, context) {
       return onboardingFor(T).sweep(now);
     case "coverage-get": case "coverage-put": case "coverage-check": case "coverage-history": case "coverage-waitlist-counts":
       return coverageDirect(event, T, now);
+    // Round 3 payments (backend A). Staff refund comes from ZoooomInternalServicePayments with by = staff:<email>.
+    case "payments-refund":
+      return paymentsFor(T).staffRefund({ requestId: str(event.requestId, 80), amount: event.amount ?? null, note: str(event.note, 500), by: str(event.by, 120),
+        kind: event.kind === "late_fee" ? "late_fee" : "service" }, now);
+    case "payments-get":
+      return paymentsFor(T).staffGet(str(event.requestId, 80));
+    case "payments-late-fee-quote":
+      return paymentsFor(T).lateFeeQuote(str(event.requestId, 80));
+    case "payments-charge-late-fee":
+      return paymentsFor(T).chargeLateFee(str(event.requestId, 80), str(event.reason, 20), now);
+    case "payments-dev-fixture":
+      return paymentsFor(T).devFixture(event);
     default:
       return { error: "unknown_action" };
   }
@@ -1118,12 +1217,18 @@ export const handler = async (event, context) => {
     if (!event?.httpMethod) return await direct(event || {}, T, now, context); // IAM direct invoke
     if (event.httpMethod === "OPTIONS") return reply(200, {});
     const path = event.resource || event.path || "";
+    if (path.endsWith("/StripeConnectWebhook")) return await stripeWebhook(event, T, now);
+    if (path.endsWith("/MechanicConnectReturn") && event.httpMethod === "GET") { // PUBLIC: Stripe onboarding -> back into the mechanic app
+      const to = connectReturnTarget(T.env, event.queryStringParameters?.r);
+      return { statusCode: 302, headers: { Location: to, "Content-Type": "text/html", "Cache-Control": "no-store" },
+        body: `<!DOCTYPE html><meta http-equiv="refresh" content="0;url=${to}"><p>Returning to Carsido Mechanic&hellip; <a href="${to}">Open the app</a></p>` };
+    }
     if (path.endsWith("/MechanicPlans") && event.httpMethod === "GET") return await publicPlans(T, now);
     if (path.endsWith("/ServiceCoverage")) return await publicCoverage(event, T, now);
     if (path.endsWith("/MechanicCalendar") && event.httpMethod === "GET") return await calendarFeed(event, T, now);
     if (path.endsWith("/MechanicSettings")) return await settings(event, context, T, now);
     if (path.endsWith("/MechanicJobs")) return await mechanicJobs(event, context, T, now);
-    if (path.endsWith("/ServiceRequests") || path.endsWith("/ServiceVoucher") || path.endsWith("/ServicePricePreview") || path.endsWith("/ServicePush")) return await serviceHttp(event, context, T, now, path);
+    if (path.endsWith("/ServiceRequests") || path.endsWith("/ServiceVoucher") || path.endsWith("/ServicePricePreview") || path.endsWith("/ServicePush") || path.endsWith("/ServicePayments")) return await serviceHttp(event, context, T, now, path);
     return reply(404, { error: "not_found" });
   } catch (e) {
     if (e instanceof SyntaxError) return reply(400, { error: "invalid_json" });

@@ -36,7 +36,7 @@ import { needsDiagnosis, cleanCredit, withDiagnosticCredit } from "./findings.mj
 const iso = (t) => new Date(t).toISOString();
 const str = (v, max = 120) => (typeof v === "string" ? v.trim().slice(0, max) : undefined);
 const ev = (kind, now, extra = {}) => ({ kind, at: iso(now), ...extra });
-const quoteIdFor = (requestId, mechanicUserId) => `q_${createHash("sha256").update(`${requestId}|${mechanicUserId}`).digest("hex").slice(0, 16)}`;
+export const quoteIdFor = (requestId, mechanicUserId) => `q_${createHash("sha256").update(`${requestId}|${mechanicUserId}`).digest("hex").slice(0, 16)}`;
 const err = (http, error, extra = {}) => ({ http, error, ...extra });
 const VOUCHER = "voucher";
 

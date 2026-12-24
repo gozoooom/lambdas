@@ -1,0 +1,7 @@
+{
+  "name": "zoooom-internal-service-payments",
+  "version": "1.0.0",
+  "description": "Staff side of service payments: payment view + refunds, forwarded to CarsidoMechanicEngine with the verified staff identity",
+  "type": "module",
+  "main": "index.mjs"
+}

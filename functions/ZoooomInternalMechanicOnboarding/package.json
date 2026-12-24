@@ -1,0 +1,7 @@
+{
+  "name": "zoooom-internal-mechanic-onboarding",
+  "version": "1.0.0",
+  "description": "Staff side of mobile-mechanic onboarding: forwards allow-listed staff actions to CarsidoMechanicEngine with the verified staff identity",
+  "type": "module",
+  "main": "index.mjs"
+}

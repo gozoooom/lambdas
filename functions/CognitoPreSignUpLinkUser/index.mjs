@@ -2,9 +2,13 @@ import { CognitoIdentityProviderClient, ListUsersCommand, AdminLinkProviderForUs
 
 const cognitoClient = new CognitoIdentityProviderClient({region: "us-west-2"});
 
+// Cognito usernames for social sign-ins look like "<provider>_<id>". The value is the
+// provider name exactly as configured on the user pool.
 const providerNamesLowerCaseLookup = {
   "google": "Google",
   "facebook": "Facebook",
+  "microsoft": "Microsoft",           // OIDC provider named "Microsoft"
+  "signinwithapple": "SignInWithApple",
 }
 
 export const handler = async (event) => {
@@ -14,7 +18,10 @@ export const handler = async (event) => {
   const userPoolId = event.userPoolId
   const email = event.request.userAttributes.email
   const username = event.userName
-  const [providerName, providerUserId] = username.split('_')
+  // Split at the FIRST underscore only: Microsoft ids can contain "_".
+  const cut = username.indexOf('_')
+  const providerName = cut > 0 ? username.slice(0, cut) : username
+  const providerUserId = cut > 0 ? username.slice(cut + 1) : ''
   
 
   switch(event.triggerSource) {

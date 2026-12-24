@@ -191,10 +191,17 @@ export function makeOffenders(deps) {
       const st = computeStanding(evs, await pol(side), now, side);
       let legacyStrikes;
       if (side === "mechanic" && deps.getProfile) legacyStrikes = ((await deps.getProfile(s.subjectId).catch(() => null))?.strikes || []).length;
-      out.push({ subjectId: s.subjectId, type: side, ...standingView(st), lastAt: s.lastAt, liftedAt: st.liftedAt,
+      // Display fields for staff (internal tool): customer name + email; mechanic name + shop name.
+      const display = deps.displayFor ? await deps.displayFor(side, s.subjectId).catch(() => null) : null;
+      const recent = evs.sort((a, b) => (a.at < b.at ? 1 : -1)).slice(0, 25);
+      const fees = {};
+      if (deps.requestFee) for (const rid of [...new Set(recent.map((e) => e.requestId).filter(Boolean))]) fees[rid] = await deps.requestFee(rid).catch(() => null);
+      out.push({ subjectId: s.subjectId, type: side, name: display?.name || null, email: display?.email || null,
+        ...(side === "mechanic" ? { shopName: display?.shopName || null } : {}), ...standingView(st), lastAt: s.lastAt, liftedAt: st.liftedAt,
         ...(legacyStrikes ? { legacyStrikes } : {}),
-        events: evs.sort((a, b) => (a.at < b.at ? 1 : -1)).slice(0, 25).map((e) => ({ at: e.at, kind: e.kind, offense: !!e.offense,
-          requestId: e.requestId || null, jobId: e.jobId || null, hoursBefore: e.hoursBefore ?? null, reason: e.reason || null, by: e.by || null, note: e.note || null })) });
+        events: recent.map((e) => ({ at: e.at, kind: e.kind, offense: !!e.offense,
+          requestId: e.requestId || null, jobId: e.jobId || null, hoursBefore: e.hoursBefore ?? null, reason: e.reason || null, by: e.by || null, note: e.note || null,
+          lateFee: e.requestId && fees[e.requestId] && (side === "customer") ? fees[e.requestId] : null })) });
     }
     return { type: side, offenders: out };
   }

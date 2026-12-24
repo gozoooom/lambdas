@@ -21,7 +21,7 @@ export function makeExtras(deps) {
   const notifyCustomer = (id, kind, data) => webPush.sendToCustomer(id, kind, data);
   const pushMechanic = (id, kind, payload) => deps.pushMechanic(id, kind, payload);
   const offenders = makeOffenders({ ddb: deps.ddb, T: deps.T, cmd: deps.cmd, loadAll: deps.loadAll, getProfile: deps.getProfile,
-    notifyCustomer, pushMechanic, email: deps.email });
+    notifyCustomer, pushMechanic, email: deps.email, displayFor: deps.displayFor, requestFee: deps.requestFee });
   let policy;
   const reminders = makeReminders({ ddb: deps.ddb, T: deps.T, cmd: deps.cmd, loadAll: deps.loadAll, getProfile: deps.getProfile,
     notifyCustomer, pushMechanic, email: deps.email, labelsOf: deps.labelsOf, formatLocalTime: deps.formatLocalTime,

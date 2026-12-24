@@ -249,13 +249,15 @@ function profileView(p) {
   const { mechanicUserId, masterMechanicId, bookingMode, takingJobs, timeZone, weeklyHours, dailyJobLimit,
     gapMinutes, homeBase, serviceRadiusMiles, vehicleTypes, tools, typicalMinutes, locationConsent,
     capabilities, plan, standing, joinedAt, updatedAt, serviceState, serviceCountyFips, serviceCountyName,
-    eligibleClasses, level, badges, hourlyRate } = p;
+    eligibleClasses, level, badges, hourlyRate, locationSharing } = p;
   return { mechanicUserId, masterMechanicId, bookingMode, takingJobs: !!takingJobs, timeZone, weeklyHours,
     dailyJobLimit, gapMinutes, homeBase, serviceRadiusMiles, vehicleTypes, tools, typicalMinutes,
     locationConsent: !!locationConsent, capabilities: capabilities || {}, plan, standing: standing || "active",
     joinedAt, updatedAt, serviceState: serviceState || null, serviceCountyFips: serviceCountyFips || null,
     serviceCountyName: serviceCountyName || null, eligibleClasses: eligibleClasses || [], level: level || "new",
-    badges: badges || [], hourlyRate: hourlyRate ?? null };
+    badges: badges || [], hourlyRate: hourlyRate ?? null,
+    locationSharing: locationSharing ? { enabled: !!locationSharing.enabled, consentVersion: locationSharing.consentVersion || null, at: locationSharing.at || null }
+      : { enabled: false, consentVersion: null, at: null } };
 }
 
 // ── settings validation ─────────────────────────────────────────────────────
@@ -829,6 +831,18 @@ function serviceFor(T) {
 }
 
 // ── Round 3, backend B: policy, offenders, reminders, live location, web push, findings ──
+/** The policy numbers the mechanic app shows (never hardcoded in the app). */
+async function mechanicPolicyNumbers(T) {
+  const c = await loadAll(ddb, T.config, ["cancellationPolicy", "liveLocation", "offenderPolicy", "reminders"]);
+  const { customer, mechanic, ...base } = c.offenderPolicy.value;
+  return {
+    cancellationPolicy: { freeUntilHours: c.cancellationPolicy.value.freeUntilHours, noShowGraceMinutes: c.cancellationPolicy.value.noShowGraceMinutes },
+    liveLocation: { visibleMinutesBefore: c.liveLocation.value.visibleMinutesBefore },
+    offenderPolicy: { windowDays: 90, warnAt: [1, 2], blockAt: 3, ...base, ...(mechanic || {}) },
+    reminders: { offsetsMinutes: c.reminders.value.offsetsMinutes },
+    configVersion: { cancellationPolicy: c.cancellationPolicy.version, liveLocation: c.liveLocation.version, offenderPolicy: c.offenderPolicy.version, reminders: c.reminders.version },
+  };
+}
 const s3 = new S3Client({ region: REGION });
 const secrets = new SecretsManagerClient({ region: REGION });
 const extrasCache = new Map();
@@ -852,6 +866,30 @@ function extrasFor(T) {
     onRequestEnded: (row, status, now) => serviceFor(T).hooks.onRequestEnded(row, status, now),
     // Backend A (payments, paymentsStore.mjs): chargeLateFee(requestId, reason, now) -> {status, amount, ...},
     // idempotent per request. Until A's paymentsFor exists here the fee stays lateFee.status "pending_charge".
+    // Staff offender list display fields (customer name/email from ZoooomUser; mechanic name + shop name).
+    displayFor: async (side, id) => {
+      if (side === "customer") {
+        const u = (await ddb.send(new QueryCommand({ TableName: T.user, KeyConditionExpression: "IdUser = :u", ExpressionAttributeValues: { ":u": id }, Limit: 1 }))).Items?.[0];
+        return u ? { name: [u.firstName, u.lastName].filter(Boolean).join(" ") || u.name || null, email: u.email || null } : null;
+      }
+      const p = await getProfile(T, id);
+      if (!p) return null;
+      const name = p.kyc?.status === "VERIFIED" && p.kyc.name ? [p.kyc.name.first, p.kyc.name.last].filter(Boolean).join(" ") : p.contactName || null;
+      let shopName = null;
+      if (p.masterMechanicId) {
+        const m = (await ddb.send(new GetCommand({ TableName: `ZoooomMasterMechanic_${T.env}`, Key: { masterMechanicId: p.masterMechanicId },
+          ProjectionExpression: "shopName, #n", ExpressionAttributeNames: { "#n": "name" } })).catch(() => ({}))).Item;
+        shopName = m?.shopName || m?.name || null;
+      }
+      return { name, email: p.contactEmail || null, shopName };
+    },
+    // Late fee on a request for the staff ledger view: B's policy record + A's payment status when present.
+    requestFee: async (requestId) => {
+      const r = (await ddb.send(new GetCommand({ TableName: T.request, Key: { requestId }, ProjectionExpression: "lateFee, payment" }))).Item;
+      const f = r?.lateFee, pf = r?.payment?.lateFee;
+      if (!f && !pf) return null;
+      return { amount: pf?.amount ?? f?.amount ?? null, status: pf?.status || f?.status || null, reason: f?.reason || pf?.reason || null };
+    },
     chargeLateFee: typeof paymentsFor === "function" ? (requestId, reason) => paymentsFor(T).chargeLateFee(requestId, reason, Date.now()) : null,
   });
   extrasCache.set(T.env, x);
@@ -917,7 +955,7 @@ async function mechanicJobs(event, context, T, now) {
     if (to - from > 62 * 86400000) return reply(400, { error: "range at most 62 days" });
     const mine = await d.myOffersAndJobs(caller.userId, new Date(from).toISOString(), new Date(to).toISOString(), now);
     return reply(200, { ...mine, quoteRequests: await serviceFor(T).quoteRequestsFor(caller.userId, now),
-      standing: await extrasFor(T).offenders.standing("mechanic", caller.userId, now) });
+      standing: await extrasFor(T).offenders.standing("mechanic", caller.userId, now), policy: await mechanicPolicyNumbers(T) });
   }
 
   const action = str(body.action, 40);
@@ -1004,7 +1042,10 @@ async function direct(event, T, now, context) {
       // Injectable clock for tests: IAM direct invoke only (no gateway route reaches this).
       const at = event.now ? Date.parse(event.now) : now;
       if (!Number.isFinite(at)) return { error: "now must be an ISO time" };
-      return extrasFor(T).reminders.sweep(at);
+      // requestIds: only those rows (an injected future clock must never fire other people's reminders/no-shows).
+      const only = Array.isArray(event.requestIds) ? event.requestIds.map((x) => str(x, 80)).filter(Boolean).slice(0, 50) : null;
+      if (event.now && !only) return { error: "requestIds required with an injected now" };
+      return extrasFor(T).reminders.sweep(at, { only });
     }
     case "offenders-list":
       return extrasFor(T).offenders.list(str(event.type, 20), now, Number(event.limit) || 100);

@@ -158,11 +158,12 @@ export function makeReminders(deps) {
     return { requestId, acted };
   }
 
-  async function sweep(now) {
-    const r = await ddb.send(new QueryCommand({ TableName: T.request, IndexName: "ReminderIndex",
-      KeyConditionExpression: "remindPk = :r AND remindAt <= :now", ExpressionAttributeValues: { ":r": "r", ":now": iso(now) }, Limit: 100 }));
+  /** `only` (tests): process just these request ids, so an injected future clock never touches anyone else's rows. */
+  async function sweep(now, { only } = {}) {
+    const keys = only ? only.map((requestId) => ({ requestId })) : (await ddb.send(new QueryCommand({ TableName: T.request, IndexName: "ReminderIndex",
+      KeyConditionExpression: "remindPk = :r AND remindAt <= :now", ExpressionAttributeValues: { ":r": "r", ":now": iso(now) }, Limit: 100 }))).Items || [];
     const out = [];
-    for (const k of r.Items || []) {
+    for (const k of keys) {
       try { out.push(await processRow(k.requestId, now)); } catch (e) { console.warn(JSON.stringify({ reminders: "row_failed", requestId: k.requestId, error: e.message })); }
     }
     return { remindersSwept: out.length, reminderResults: out };

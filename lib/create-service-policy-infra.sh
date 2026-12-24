@@ -101,6 +101,7 @@ aws iam put-role-policy --role-name $ROLE --policy-name CarsidoMechanicEngineRou
    \"Resource\":\"${T}/CarsidoWebPushSubscription_*\"},
   {\"Sid\":\"VapidSecret\",\"Effect\":\"Allow\",\"Action\":\"secretsmanager:GetSecretValue\",\"Resource\":\"arn:aws:secretsmanager:${REGION}:${ACCT}:secret:carsido/webpush/vapid-*\"},
   {\"Sid\":\"FindingsPhotos\",\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\",\"s3:GetObject\"],\"Resource\":\"arn:aws:s3:::carsido-mechanic-credentials-*-${ACCT}/findings/*\"},
+  {\"Sid\":\"ShopNameReadDev\",\"Effect\":\"Allow\",\"Action\":\"dynamodb:GetItem\",\"Resource\":\"${T}/ZoooomMasterMechanic_dev\"},
   {\"Sid\":\"DiagnosisRecordReplaceDev\",\"Effect\":\"Allow\",\"Action\":\"dynamodb:PutItem\",\"Resource\":\"${T}/ZoooomServiceRecord_dev\"}
  ]}"
 echo "  ✓ policy set"

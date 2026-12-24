@@ -480,10 +480,14 @@ try:
        any(x.get("type") in ("payment_intent.amount_capturable_updated", "payment_intent.canceled") for x in wh), sorted({x.get("type") for x in wh}))
 
     DE = weekday_in(3); DG = weekday_in(6, 10)
-    # ── 9. insufficient funds (4000 0000 0000 9995) -> auth_failed -> card update -> hold ──
+    # ── 9. declined card -> auth_failed -> card update -> hold ──
     EEMAIL, ETOK = make_customer("e", "Emery"); E = sub_of(ETOK)
+    # Stripe TEST declines 4000 0000 0000 9995 already when it is saved (attach), so it can never become a card on file:
     fe = invoke({"action": "payments-dev-fixture", "customerUserId": E, "card": "insufficient_funds"})
-    ok("E's default card is 4000 0000 0000 9995 (insufficient funds)", (fe.get("customer") or {}).get("defaultPaymentMethodId"), fe)
+    ok("4000 0000 0000 9995 (insufficient funds) is refused when saved -> card_declined, no card on file", fe.get("error") == "card_declined", fe)
+    # ... so the hold decline is exercised with 4000 0000 0000 0341 (saves fine, every charge/authorization declined).
+    fe = invoke({"action": "payments-dev-fixture", "customerUserId": E, "card": "decline"})
+    ok("E's default card is 4000 0000 0000 0341", (fe.get("customer") or {}).get("defaultPaymentMethodId"), fe)
     created["stripeCustomers"].add(tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{E}", "sk": "stripe"})["Item"]["stripeCustomerId"])
     pin_classes()
     s, r = svc(ETOK, action="submit", idempotencyKey=f"e2e-{TS}-inst-e", draft=draft(vehicle={"year": 2015, "make": "Kia", "model": "Soul"},
@@ -492,8 +496,8 @@ try:
     ok("E submits (card on file, insufficient funds)", s == 201 and RID5, (s, r))
     s, r = mjobs(action="accept-offer", requestId=RID5); J5 = (r.get("job") or {}).get("jobId"); created["jobs"].add(J5)
     s, d = detail(ETOK, RID5); p5 = d["request"].get("payment", {})
-    ok("insufficient funds at booking -> payment.status auth_failed ('insufficient funds'), hold failed with a cancelAt 12 h before the start",
-       p5.get("status") == "auth_failed" and p5.get("failureMessage") == "insufficient funds" and (p5.get("hold") or {}).get("status") == "failed"
+    ok("declined at booking -> payment.status auth_failed (failureMessage), hold failed with a cancelAt 12 h before the start",
+       p5.get("status") == "auth_failed" and p5.get("failureMessage") and (p5.get("hold") or {}).get("status") == "failed"
        and (p5.get("hold") or {}).get("cancelAt"), p5)
     ok("customer told at once: hold_failed audit + holdfail marker (email + push sent by the engine)",
        tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{E}", "sk": f"holdfail#{RID5}"}).get("Item") is not None)
@@ -504,7 +508,7 @@ try:
 
     # ── 10. still no hold 12 h before the visit -> free system cancel (injected clock) ──
     FEMAIL, FTOK = make_customer("f", "Finley"); F = sub_of(FTOK)
-    invoke({"action": "payments-dev-fixture", "customerUserId": F, "card": "insufficient_funds"})
+    invoke({"action": "payments-dev-fixture", "customerUserId": F, "card": "decline"})
     created["stripeCustomers"].add(tbl("CarsidoServicePayment").get_item(Key={"pk": f"cust#{F}", "sk": "stripe"})["Item"]["stripeCustomerId"])
     pin_classes()
     s, r = svc(FTOK, action="submit", idempotencyKey=f"e2e-{TS}-inst-f", draft=draft(vehicle={"year": 2014, "make": "Subaru", "model": "Outback"},

@@ -86,9 +86,17 @@ def draft(**over):
 mtok = cog.initiate_auth(ClientId=MECH_CLIENT, AuthFlow="USER_AUTH", AuthParameters={"USERNAME": MECH_USER, "PREFERRED_CHALLENGE": "PASSWORD", "PASSWORD": MECH_PW})
 MTOK = mtok["AuthenticationResult"]["IdToken"]; ME = sub_of(MTOK)
 profiles = tbl("CarsidoMechanicProfile")
+def all_off(v): return not v["consumerEnabled"] and not any(r["enabled"] for r in v["regions"])
+# Other suites share this mechanic and the coverage switch: wait until none is mid-run.
+for _ in range(90):
+    cov0 = invoke({"action": "config-get", "key": "serviceCoverage"})
+    if all_off(cov0["value"]) and not (profiles.get_item(Key={"mechanicUserId": ME})["Item"].get("stripeConnect") or {}).get("fixture"): break
+    print("another e2e run is using the shared mechanic / coverage; waiting ..."); time.sleep(10)
+else:
+    sys.exit("shared mechanic / coverage still busy after 15 min; not starting")
 SNAPSHOT = profiles.get_item(Key={"mechanicUserId": ME})["Item"]
-cov0 = invoke({"action": "config-get", "key": "serviceCoverage"})
 COV_VALUE0, COV_VER0 = cov0["value"], cov0["version"]
+FIXTURE = False
 
 try:
     AEMAIL, ATOK = make_customer("a", "Avery"); A = sub_of(ATOK)
@@ -108,6 +116,13 @@ try:
                                    ":caps": caps, ":w": allday, ":d": 20, ":h": {"lat": Decimal("37.7749"), "lng": Decimal("-122.4194")},
                                    ":r": 20, ":tz": "America/Los_Angeles",
                                    ":ls": {"enabled": True, "consentVersion": "e2e-location-v1", "at": "2026-12-24T00:00:00Z"}})  # Round 3: required to take jobs
+
+    # Backend A's payment gates (card to book, Connect to accept): test card + fixture Connect account.
+    fx = invoke({"action": "payments-dev-fixture", "mechanicUserId": ME, "customerUserId": A, "card": "visa"})
+    if not fx.get("error"):
+        FIXTURE = True
+        invoke({"action": "payments-dev-fixture", "customerUserId": B, "card": "visa"})
+    print("payments fixture:", "used" if FIXTURE else f"not available ({fx.get('error')})")
 
     # Coverage ON for the Bay Area for this run only.
     on = json.loads(json.dumps(COV_VALUE0)); on["consumerEnabled"] = True
@@ -355,16 +370,20 @@ finally:
     for vin, uid in created["vehicles"]: safe(tbl("ZoooomVehicle").delete_item, Key={"vin": vin, "userId": uid})
     for uid, em in created["userRows"]: safe(tbl("ZoooomUser").delete_item, Key={"IdUser": uid, "email": em})
     for u in created["users"]: safe(cog.admin_delete_user, UserPoolId=CUST_POOL, Username=u)
+    if FIXTURE:
+        for c in custs: safe(invoke, {"action": "payments-dev-fixture", "customerUserId": c, "remove": True})
+        safe(invoke, {"action": "payments-dev-fixture", "mechanicUserId": ME, "remove": True})
     safe(profiles.put_item, Item=SNAPSHOT)
     cur = invoke({"action": "config-get", "key": "serviceCoverage"})
-    if cur.get("value") != COV_VALUE0:
-        safe(invoke, {"action": "coverage-put", "value": COV_VALUE0, "expectVersion": cur["version"], "changedBy": "e2e:service-requests", "note": "e2e: restore (all OFF)"})
+    if not all_off(cur["value"]):
+        offv = json.loads(json.dumps(cur["value"])); offv["consumerEnabled"] = False
+        for r in offv["regions"]: r["enabled"] = False
+        safe(invoke, {"action": "coverage-put", "value": offv, "expectVersion": cur["version"], "changedBy": "e2e:service-requests", "note": "e2e: restore (all OFF)"})
     restored = invoke({"action": "config-get", "key": "serviceCoverage"})["value"]
-    all_off = not restored["consumerEnabled"] and not any(r["enabled"] for r in restored["regions"])
     left = [rid for rid in created["requests"] if rid and reqT.get_item(Key={"requestId": rid}).get("Item")]
     ok("cleanup: requests, jobs, vouchers, records, garage car, users, customers deleted; mechanic profile restored", not errs and not left
        and profiles.get_item(Key={"mechanicUserId": ME})["Item"] == SNAPSHOT, (errs, left))
-    ok("coverage restored: master switch OFF, every region OFF", all_off, restored.get("consumerEnabled"))
+    ok("coverage restored: master switch OFF, every region OFF", all_off(restored), restored.get("consumerEnabled"))
 
 passed = sum(1 for _, p in results if p)
 print(f"\n{passed}/{len(results)} passed")

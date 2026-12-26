@@ -65,10 +65,70 @@ export function hardFilter(c, request, service, config) {
       && !p.vehicleTypes.includes(request.vehicleType)) return "vehicle_type";
   if ((service.tools || []).some((t) => !(p.tools || []).includes(t))) return "missing_tools";
   if (c.plan?.atJobCap) return "plan_job_cap";
-  if (!isLoc(p.homeBase)) return "no_home_base";
-  const radius = p.serviceRadiusMiles ?? eng.defaultServiceRadiusMiles;
-  if (haversineMiles(p.homeBase, request.location) > radius) return "outside_service_area";
+  const area = c.area || effectiveArea(p, c.listing, eng);
+  if (!area.center) return "no_home_base";
+  if (haversineMiles(area.center, request.location) > area.radiusMiles) return "outside_service_area";
   return null;
+}
+
+const KM_PER_MI = 1.609344;
+const round1 = (x) => Math.round(x * 10) / 10;
+
+/**
+ * ONE SERVICE AREA (owner decision, Dec 26 2026). The shop listing's mobile service area
+ * (ZoooomMasterMechanic: isMobileService, serviceRadius + serviceRadiusUnit, pin
+ * serviceAreaLatitude/Longitude, else the listing's latitude/longitude) is where the
+ * mechanic works, and is what customers see. Returns it in miles, or null when the
+ * listing has no usable area (not mobile, no radius, or no pin).
+ */
+export function listingArea(shop) {
+  if (!shop || !(shop.isMobileService || shop.mobile)) return null;
+  const num = (v) => (v === null || v === undefined || v === "" ? NaN : Number(v));
+  const pinned = isLoc({ lat: num(shop.serviceAreaLatitude), lng: num(shop.serviceAreaLongitude) });
+  const center = pinned
+    ? { lat: num(shop.serviceAreaLatitude), lng: num(shop.serviceAreaLongitude) }
+    : { lat: num(shop.latitude), lng: num(shop.longitude) };
+  const radius = num(shop.serviceRadius);
+  if (!isLoc(center) || !(radius > 0)) return null;
+  const unit = String(shop.serviceRadiusUnit || "miles").toLowerCase() === "km" ? "km" : "miles";
+  const label = (typeof shop.mobileServiceAddress === "string" && shop.mobileServiceAddress.trim())
+    || [shop.city, shop.state].filter(Boolean).join(", ") || null;
+  return {
+    center: { ...center, label }, radius, unit, pinned,
+    radiusMiles: round1(unit === "km" ? radius / KM_PER_MI : radius),
+  };
+}
+
+/**
+ * The area matching uses. The listing's area wins; the mechanic's jobs setting
+ * jobsRadiusLimitMiles is only an optional TIGHTER limit ("only send me jobs within N
+ * miles"), never wider than the listing. With no listing area, the old jobs-setting
+ * homeBase + serviceRadiusMiles still work (so existing mechanics keep matching).
+ *   -> { source: "shop_listing" | "jobs_setting" | "none", center, radiusMiles, listingRadiusMiles, limitMiles }
+ */
+export function effectiveArea(p, listing, eng = {}) {
+  const lim = Number(p?.jobsRadiusLimitMiles);
+  const limit = Number.isFinite(lim) && lim > 0 ? lim : null;
+  if (listing) {
+    const limitMiles = limit != null && limit < listing.radiusMiles ? limit : null;
+    return { source: "shop_listing", center: listing.center, radiusMiles: limitMiles ?? listing.radiusMiles,
+      listingRadiusMiles: listing.radiusMiles, listingRadius: listing.radius, listingRadiusUnit: listing.unit,
+      pinned: listing.pinned, limitMiles };
+  }
+  if (isLoc(p?.homeBase)) {
+    const base = p.serviceRadiusMiles ?? eng.defaultServiceRadiusMiles ?? 20;
+    const limitMiles = limit != null && limit < base ? limit : null;
+    return { source: "jobs_setting", center: p.homeBase, radiusMiles: limitMiles ?? base,
+      listingRadiusMiles: null, limitMiles };
+  }
+  return { source: "none", center: null, radiusMiles: null, listingRadiusMiles: null, limitMiles: limit };
+}
+
+/** Where a mechanic starts from when there is no previous job or live location. */
+function homeOf(c) {
+  if (isLoc(c.profile.homeBase)) return c.profile.homeBase;
+  const a = c.area || (c.listing ? { center: c.listing.center } : null);
+  return a && isLoc(a.center) ? a.center : null;
 }
 
 /**
@@ -85,6 +145,7 @@ export function onTimeCheck(c, request, service, config, now) {
   const dailyLimit = p.dailyJobLimit ?? eng.defaultDailyJobLimit;
   const tz = p.timeZone || "America/Los_Angeles";
   const cust = request.location;
+  const home = homeOf(c);
 
   const live = isLoc(p.lastLocation) && p.locationConsent
     && now - Date.parse(p.lastLocation.at) <= eng.locationFreshMinutes * MIN ? p.lastLocation : null;
@@ -105,7 +166,7 @@ export function onTimeCheck(c, request, service, config, now) {
     if (live && t - now < 3 * 60 * MIN) {
       return { loc: live, freeAt: now, from: "live_location", extraMargin: 0 };
     }
-    return { loc: p.homeBase, freeAt: now, from: "home_base",
+    return { loc: home, freeAt: now, from: "home_base",
       extraMargin: live ? 0 : eng.noLocationExtraMarginMinutes * MIN };
   }
 
@@ -162,7 +223,7 @@ export function onTimeCheck(c, request, service, config, now) {
     if (d != null) cands.add(j.e + gap + d * MIN + eng.onTimeMarginMinutes * MIN);
   }
   for (const b of busy) cands.add(b.e + gap);
-  for (const loc of [live, p.homeBase]) {
+  for (const loc of [live, home]) {
     const d = driveMinutes(loc, cust, dt);
     if (d != null) {
       const extra = loc === live ? 0 : (live ? 0 : eng.noLocationExtraMarginMinutes * MIN);
@@ -202,7 +263,7 @@ function rankKeys(m, request, config, opts) {
 /**
  * @param request   { serviceType, vehicleType?, location:{lat,lng}, windowStart, windowEnd,
  *                    preferredMechanicUserId?, neverMatchMechanicIds?, customerHistory? }
- * @param candidates [{ profile, jobs, busy, plan, jobsLast7Days }]
+ * @param candidates [{ profile, jobs, busy, plan, jobsLast7Days, listing? }]  listing = listingArea(shop row)
  * @param config    { engine, services } values
  */
 /**
@@ -273,6 +334,7 @@ export function match(request, candidates, config, now, opts = {}) {
     driveMinutes: m.driveMinutes,
     extraDriveMinutes: m.extraDriveMinutes,
     origin: m.origin,
+    areaSource: (m.area || effectiveArea(m.profile, m.listing, config.engine)).source,
     explain: Object.fromEntries(order.map((k) => [k, m.keys[k]])),
   }));
 

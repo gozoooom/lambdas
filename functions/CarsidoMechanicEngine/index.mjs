@@ -5,7 +5,12 @@
  * HTTP (mechanic gateway h7g4lqgvof, ${stageVariables.lambdaAlias}):
  *   GET  /MechanicPlans                      PUBLIC. Current plan prices + launch offer + service catalog,
  *                                            for the sign-up screen. Says `sample:true` while prices are TBD.
- *   GET  /MechanicSettings?masterMechanicId= COGNITO. The caller's profile + effective plan.
+ *   GET  /MechanicSettings?masterMechanicId= COGNITO. The caller's profile + effective plan + serviceArea:
+ *                                            the area matching uses {source: shop_listing | jobs_setting | none,
+ *                                            center, radiusMiles, listing, jobsRadiusLimitMiles, limitApplied}.
+ *                                            ONE SERVICE AREA (Dec 26 2026): the shop listing's mobile area wins;
+ *                                            update-settings {jobsRadiusLimitMiles: N | null} is only a tighter
+ *                                            limit; homeBase + serviceRadiusMiles are the fallback with no listing area.
  *   POST /MechanicSettings {action, masterMechanicId, ...}  COGNITO.
  *        update-settings | set-taking-jobs | update-location | set-capabilities | choose-plan
  *        | register-device | unregister-device
@@ -48,7 +53,10 @@
  *   /ServiceRequests  POST cancel {confirmLateFee?} (late -> preview first) | reschedule (after booking = proposal)
  *                     | accept-reschedule | decline-reschedule {requestId, proposalId};  GET ?requestId=&location=1
  *                     -> live mechanic location in the window;  GET (list) adds standing {status, offenses90d}
- *   GET|POST /ServicePush   CUSTOMER COGNITO. {vapidPublicKey} | {action: subscribe | unsubscribe}
+ *   GET|POST /ServicePush   CUSTOMER COGNITO. {vapidPublicKey, phonePush} | {action: subscribe | unsubscribe}
+ *                     PHONE PUSH (Dec 26 2026, phonePush.mjs): every customer update also goes to the consumer app
+ *                     (SNS endpoints in MobileNotificationToken_<env>) unless notificationPreferences.servicePush
+ *                     is false.  GET ?scope=phone -> {phonePush} | POST {action:"set-phone-push", enabled}
  *   /MechanicSettings  set-location-sharing {enabled, consentVersion} (required to take any job)
  *   /MechanicJobs      post-location {jobId, lat, lng, heading?, speed?} | propose-reschedule {jobId, windowStart,
  *                      windowEnd, reason} | accept-reschedule | decline-reschedule {jobId, proposalId, reason?}
@@ -80,6 +88,7 @@
  *   {action:"choose", requestId, customerUserId, choice}   wait for preferred | someone now
  *   {action:"customer-cancel", requestId, customerUserId}
  *   {action:"get-request", requestId}
+ *   {action:"phone-push-check", customerUserId, kind?, requestId?}   DEV only: one service phone push (phonePush.mjs)
  *   {action:"sweep-offers"}                            EventBridge, every minute (also expires quote requests,
  *                                                      sends 24 h / 2 h reminders, detects mechanic no-shows)
  *   {action:"sweep-reminders", now?}                   the reminder part alone, with an injectable clock (tests)
@@ -124,7 +133,7 @@ import { jobsToIcs } from "./ics.mjs";
 import { verifiedCaller, envFromContext } from "./mechanicAuth.mjs";
 import { loadConfig, loadAll, putConfig, validateConfig, getConfigVersion } from "./config.mjs";
 import { effectivePlan } from "./plans.mjs";
-import { match } from "./engine.mjs";
+import { match, listingArea, effectiveArea } from "./engine.mjs";
 import { isValidTimeZone } from "./tz.mjs";
 import { DEFAULT_CONFIG, CONFIG_KEYS } from "./defaults.mjs";
 import { makeDispatch } from "./dispatch.mjs";
@@ -153,6 +162,8 @@ import { formatLocalTime } from "./push.mjs";
 import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { SecretsManagerClient, GetSecretValueCommand } from "@aws-sdk/client-secrets-manager";
+import { SNSClient, PublishCommand, DeleteEndpointCommand } from "@aws-sdk/client-sns";
+import { makePhonePush } from "./phonePush.mjs";
 
 const REGION = process.env.AWS_REGION || "us-west-2";
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: REGION }), {
@@ -183,6 +194,9 @@ const tables = (context) => {
     offense: `CarsidoServiceOffense${s}`,
     location: `CarsidoMechanicLocation${s}`,
     webPushSub: `CarsidoWebPushSubscription${s}`,
+    // Consumer-app phone push (Dec 26 2026, phonePush.mjs): device tokens + push engagement rows.
+    mobileToken: `MobileNotificationToken${s}`,
+    pushEvent: `ZoooomPushEvent${s}`,
   };
 };
 
@@ -249,6 +263,33 @@ async function getProfile(T, mechanicUserId) {
   return r.Item || null;
 }
 
+/**
+ * ONE SERVICE AREA (Dec 26 2026): the shop listing's mobile service area, from the
+ * master shop record MasterMechanicUpdate writes. Null when the listing has no usable
+ * area; matching then falls back to the jobs setting's homeBase + serviceRadiusMiles.
+ * IAM: dynamodb:GetItem on ZoooomMasterMechanic_<env> (ShopNameReadDev on dev).
+ */
+async function shopListingArea(T, masterMechanicId) {
+  if (!masterMechanicId) return null;
+  const r = await ddb.send(new GetCommand({ TableName: `ZoooomMasterMechanic_${T.env}`, Key: { masterMechanicId },
+    ProjectionExpression: "isMobileService, mobile, mobileServiceAddress, serviceRadius, serviceRadiusUnit, serviceAreaLatitude, serviceAreaLongitude, latitude, longitude, city, #st",
+    ExpressionAttributeNames: { "#st": "state" } })).catch((e) => { console.warn("shopListingArea", masterMechanicId, e.name); return {}; });
+  return listingArea(r.Item);
+}
+
+/** The settings screen's view of the effective area: which one matching uses, and why. */
+function serviceAreaView(p, listing, eng) {
+  const a = effectiveArea(p || {}, listing, eng);
+  return {
+    source: a.source, // shop_listing | jobs_setting | none
+    center: a.center ? { lat: a.center.lat, lng: a.center.lng, label: a.center.label || null } : null,
+    radiusMiles: a.radiusMiles,
+    listing: listing ? { label: listing.center.label, radius: listing.radius, unit: listing.unit, radiusMiles: listing.radiusMiles, pinned: listing.pinned } : null,
+    jobsRadiusLimitMiles: p?.jobsRadiusLimitMiles ?? null,
+    limitApplied: a.limitMiles != null,
+  };
+}
+
 function monthStartIso(now) {
   const d = new Date(now);
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)).toISOString();
@@ -274,12 +315,12 @@ async function jobsBetween(T, mechanicUserId, fromIso, toIso) {
 function profileView(p) {
   if (!p) return null;
   const { mechanicUserId, masterMechanicId, bookingMode, takingJobs, timeZone, weeklyHours, dailyJobLimit,
-    gapMinutes, homeBase, serviceRadiusMiles, vehicleTypes, tools, typicalMinutes, locationConsent,
+    gapMinutes, homeBase, serviceRadiusMiles, jobsRadiusLimitMiles, vehicleTypes, tools, typicalMinutes, locationConsent,
     capabilities, plan, standing, joinedAt, updatedAt, serviceState, serviceCountyFips, serviceCountyName,
     eligibleClasses, level, badges, hourlyRate, locationSharing } = p;
   return { mechanicUserId, masterMechanicId, bookingMode, takingJobs: !!takingJobs, timeZone, weeklyHours,
-    dailyJobLimit, gapMinutes, homeBase, serviceRadiusMiles, vehicleTypes, tools, typicalMinutes,
-    locationConsent: !!locationConsent, capabilities: capabilities || {}, plan, standing: standing || "active",
+    dailyJobLimit, gapMinutes, homeBase, serviceRadiusMiles, jobsRadiusLimitMiles: jobsRadiusLimitMiles ?? null,
+    vehicleTypes, tools, typicalMinutes, locationConsent: !!locationConsent, capabilities: capabilities || {}, plan, standing: standing || "active",
     joinedAt, updatedAt, serviceState: serviceState || null, serviceCountyFips: serviceCountyFips || null,
     serviceCountyName: serviceCountyName || null, eligibleClasses: eligibleClasses || [], level: level || "new",
     badges: badges || [], hourlyRate: hourlyRate ?? null,
@@ -315,6 +356,9 @@ function validateSettings(b, eng) {
   num("dailyJobLimit", 1, 20);
   num("gapMinutes", 0, 120);
   num("serviceRadiusMiles", 1, 100, false);
+  // Optional tighter limit inside the shop listing's area; null clears it (= the whole listing area).
+  if (b.jobsRadiusLimitMiles === null) set.jobsRadiusLimitMiles = null;
+  else num("jobsRadiusLimitMiles", 1, 100, false);
   if (b.homeBase !== undefined) {
     const h = b.homeBase;
     if (!h || typeof h.lat !== "number" || typeof h.lng !== "number" || Math.abs(h.lat) > 90 || Math.abs(h.lng) > 180) {
@@ -544,9 +588,11 @@ async function settings(event, context, T, now) {
 
   if (method === "GET") {
     const p = await getProfile(T, caller.userId);
-    const { services } = await loadAll(ddb, T.config, ["services"]);
+    const { services, engine } = await loadAll(ddb, T.config, ["services", "engine"]);
+    const listing = await shopListingArea(T, masterMechanicId);
     return reply(200, {
       profile: profileView(p),
+      serviceArea: serviceAreaView(p, listing, engine.value),
       exists: !!p,
       plan: await planFor(T, p || { mechanicUserId: caller.userId }, now),
       capabilityCatalog: [...new Set(Object.values(services.value).map((s) => s.capability))].sort(),
@@ -579,7 +625,7 @@ async function settings(event, context, T, now) {
     if (err.length) return reply(400, { error: "invalid_settings", details: err });
     if (set.locationConsent === false) set.lastLocation = null; // withdrawing consent erases the last ping
     const p = await upsertProfile(T, caller, masterMechanicId, set, now);
-    return reply(200, { profile: profileView(p) });
+    return reply(200, { profile: profileView(p), serviceArea: serviceAreaView(p, await shopListingArea(T, p.masterMechanicId), eng) });
   }
 
   if (action === "set-taking-jobs") {
@@ -588,7 +634,7 @@ async function settings(event, context, T, now) {
     if (on) {
       const missing = [];
       if (!p0?.serviceState) missing.push("serviceState");
-      if (!p0?.homeBase) missing.push("homeBase");
+      if (!p0?.homeBase && !(await shopListingArea(T, masterMechanicId))) missing.push("serviceArea");
       if (!p0?.timeZone) missing.push("timeZone");
       if (!p0?.weeklyHours || !Object.keys(p0.weeklyHours).length) missing.push("weeklyHours");
       if (!Object.keys(p0?.capabilities || {}).length) missing.push("capabilities");
@@ -793,6 +839,9 @@ async function runMatch(T, request, now, onlyProfile = null) {
   const from = new Date(Math.min(ws, now) - 7 * 86400000).toISOString();
   const to = new Date(we + 86400000).toISOString();
   const mStart = monthStartIso(now);
+  // One service area: each shop listing's area, read once per shop.
+  const listings = new Map();
+  for (const id of new Set(profiles.map((p) => p.masterMechanicId).filter(Boolean))) listings.set(id, await shopListingArea(T, id));
   const candidates = await Promise.all(profiles.map(async (profile) => {
     // request.ignoreJobId: re-checking a reschedule, the job being moved must not block itself.
     const jobs = (await jobsBetween(T, profile.mechanicUserId, from < mStart ? from : mStart, to)).filter((j) => !request.ignoreJobId || j.jobId !== request.ignoreJobId);
@@ -804,6 +853,7 @@ async function runMatch(T, request, now, onlyProfile = null) {
       busy: await calendarsFor(T).busyFor(profile.mechanicUserId, Date.parse(from), Date.parse(to)),
       plan: effectivePlan(profile, cfg.plans, now, thisMonth),
       jobsLast7Days: last7,
+      listing: listings.get(profile.masterMechanicId) || null,
     };
   }));
 
@@ -887,6 +937,15 @@ async function mechanicPolicyNumbers(T) {
 const s3 = new S3Client({ region: REGION });
 const secrets = new SecretsManagerClient({ region: REGION });
 const extrasCache = new Map();
+const sns = new SNSClient({ region: REGION });
+const phoneCache = new Map();
+/** Consumer-app phone push for service updates (phonePush.mjs). */
+function phonePushFor(T) {
+  if (!phoneCache.has(T.env)) phoneCache.set(T.env, makePhonePush({ ddb, T, cmd: { QueryCommand, DeleteCommand, PutCommand, UpdateCommand },
+    sns, PublishCommand, DeleteEndpointCommand, prefsFor: prefsFor(T) }));
+  return phoneCache.get(T.env);
+}
+
 function extrasFor(T) {
   if (extrasCache.has(T.env)) return extrasCache.get(T.env);
   const bucket = `carsido-mechanic-credentials-${T.env}-754623618539`;
@@ -896,6 +955,7 @@ function extrasFor(T) {
     runMatchFor: (request, now, profile) => runMatch(T, request, now, profile),
     dispatcher: () => dispatcherFor(T),
     pushMechanic: makePush({ ddb, T, GetCommand, UpdateCommand }),
+    phonePush: phonePushFor(T),
     email: makeEmailer({ ses, SendEmailCommand, env: T.env, prefsFor: prefsFor(T) }),
     getSecret: async (name) => (await secrets.send(new GetSecretValueCommand({ SecretId: name }))).SecretString,
     presignPut: (key, type) => getSignedUrl(s3, new PutObjectCommand({ Bucket: bucket, Key: key, ContentType: type }), { expiresIn: 600 }),
@@ -1002,7 +1062,17 @@ async function serviceHttp(event, context, T, now, path) {
   const body = event.httpMethod === "POST" ? JSON.parse(event.body || "{}") : {};
   const svc = serviceFor(T);
   if (path.endsWith("/ServicePush")) {
+    // Phone push (consumer app): GET ?scope=phone -> {phonePush}; POST {action:"set-phone-push", enabled}.
+    const phone = phonePushFor(T);
+    if (event.httpMethod === "POST" && body.action === "set-phone-push") {
+      const { http = 200, ...rest } = await phone.setPref(caller.userId, body.enabled);
+      return reply(http, rest);
+    }
+    if (event.httpMethod === "GET" && event.queryStringParameters?.scope === "phone") {
+      return reply(200, { phonePush: await phone.getPref(caller.userId) });
+    }
     const { http = 200, ...rest } = await extrasFor(T).webPush.http(event.httpMethod, caller, body, now);
+    if (event.httpMethod === "GET" && http === 200) rest.phonePush = await phone.getPref(caller.userId).catch(() => true);
     return reply(http, rest);
   }
   const pay = paymentsFor(T);
@@ -1158,6 +1228,13 @@ async function direct(event, T, now, context) {
       return withFlush(dispatcherFor(T), (d) => d.customerCancel(str(event.requestId, 80), str(event.customerUserId, 80), now));
     case "get-request":
       return (await dispatcherFor(T).getRequest(str(event.requestId, 80))) || { error: "not_found" };
+    case "phone-push-check": {
+      // DEV only: one service phone push to ONE customer's registered phones (ops check of phonePush.mjs).
+      if (T.env !== "dev") return { error: "dev_only" };
+      const id = str(event.customerUserId, 80);
+      if (!id) return { error: "customerUserId required" };
+      return phonePushFor(T).sendToCustomer(id, str(event.kind, 40) || "status_changed", { requestId: str(event.requestId, 120) });
+    }
     case "rate-mechanic": {
       const { http, ...rest } = await ratingsFor(T).rate("customer", str(event.jobId, 80), str(event.customerUserId, 80),
         { mechanicStars: event.mechanicStars, workStars: event.workStars, tags: event.tags, comment: event.comment }, now);

@@ -1636,3 +1636,96 @@ test("offenders: a lift clears events stamped later than the wall clock (lift is
   assert.equal(r.standing.status, "ok");
   assert.equal(r.standing.offenses90d, 0);
 });
+
+// ── ONE SERVICE AREA (Dec 26 2026): the shop listing's area wins; jobs radius is a tighter limit ──
+import { listingArea, effectiveArea } from "./engine.mjs";
+
+test("service area: listing area is used instead of the jobs homeBase", () => {
+  const listing = listingArea({ isMobileService: true, serviceRadius: 60, serviceRadiusUnit: "miles",
+    serviceAreaLatitude: SJ.lat, serviceAreaLongitude: SJ.lng, mobileServiceAddress: "San Jose, CA" });
+  assert.equal(listing.radiusMiles, 60);
+  // homeBase SF with 20 mi would reach the Mission; a 5 mi listing around SJ must not.
+  const small = listingArea({ isMobileService: true, serviceRadius: 5, serviceAreaLatitude: SJ.lat, serviceAreaLongitude: SJ.lng });
+  const r = match(req(), [{ ...mech("x"), listing: small }], config, NOW);
+  assert.equal(r.rejected[0].reason, "outside_service_area");
+  const ok = match(req(), [{ ...mech("y"), listing }], config, NOW);
+  assert.equal(ok.matches.length, 1);
+  assert.equal(ok.matches[0].areaSource, "shop_listing");
+});
+
+test("service area: jobsRadiusLimitMiles narrows the listing area, never widens it", () => {
+  const listing = listingArea({ isMobileService: true, serviceRadius: 60, serviceAreaLatitude: SJ.lat, serviceAreaLongitude: SJ.lng });
+  const narrowed = match(req(), [{ ...mech("x", { profile: { jobsRadiusLimitMiles: 10 } }), listing }], config, NOW);
+  assert.equal(narrowed.rejected[0].reason, "outside_service_area");
+  const a = effectiveArea({ jobsRadiusLimitMiles: 90 }, listing, config.engine);
+  assert.equal(a.radiusMiles, 60);
+  assert.equal(a.limitMiles, null);
+  assert.equal(effectiveArea({ jobsRadiusLimitMiles: 10 }, listing, config.engine).radiusMiles, 10);
+});
+
+test("service area: km listing converts; no listing falls back to homeBase; none -> no_home_base", () => {
+  const km = listingArea({ mobile: true, serviceRadius: 16.09344, serviceRadiusUnit: "km", latitude: SF.lat, longitude: SF.lng });
+  assert.equal(km.radiusMiles, 10);
+  assert.equal(km.pinned, false);
+  assert.equal(listingArea({ isMobileService: false, serviceRadius: 10, latitude: 1, longitude: 1 }), null);
+  assert.equal(listingArea({ isMobileService: true, latitude: 1, longitude: 1 }), null);
+  const fb = effectiveArea({ homeBase: SF, serviceRadiusMiles: 20 }, null, config.engine);
+  assert.equal(fb.source, "jobs_setting");
+  assert.equal(fb.radiusMiles, 20);
+  const none = match(req(), [mech("n", { profile: { homeBase: null } })], config, NOW);
+  assert.equal(none.rejected[0].reason, "no_home_base");
+  // listing area and no homeBase: the listing center is the start point
+  const listing = listingArea({ isMobileService: true, serviceRadius: 20, serviceAreaLatitude: SF.lat, serviceAreaLongitude: SF.lng });
+  const r = match(req(), [{ ...mech("h", { profile: { homeBase: null } }), listing }], config, NOW);
+  assert.equal(r.matches.length, 1);
+  assert.equal(r.matches[0].origin, "home_base");
+});
+
+// ── Phone push to the consumer app (Dec 26 2026, phonePush.mjs) ──
+import { makePhonePush, phoneMessage, servicePath, phonePushOn } from "./phonePush.mjs";
+
+test("phone push: payloads carry the deep link + push tracking ids, iOS and Android", () => {
+  const ids = { pushId: "p_1", campaignId: "svc_quote_ready" };
+  const text = { title: "Your quote is ready", body: "Tap" };
+  const ios = phoneMessage("ios", text, "quote_ready", { requestId: "r 1" }, ids);
+  const apns = JSON.parse(JSON.parse(ios.Message).APNS);
+  assert.equal(apns.aps.alert.title, "Your quote is ready");
+  assert.equal(apns.url, "/dashboard/service/requests/r%201");
+  assert.equal(apns.body.pushId, "p_1");
+  assert.equal(apns.requestId, "r 1");
+  assert.equal(ios.MessageAttributes["AWS.SNS.MOBILE.APNS.PUSH_TYPE"].StringValue, "alert");
+  const and = phoneMessage("android", text, "quote_ready", {}, ids);
+  const fcm = JSON.parse(JSON.parse(and.Message).GCM).fcmV1Message.message;
+  assert.equal(fcm.data.campaignId, "svc_quote_ready");
+  assert.equal(fcm.data.url, "/dashboard/service/appointments");
+  assert.ok(Object.values(fcm.data).every((v) => typeof v === "string"));
+  assert.equal(servicePath({}), "/dashboard/service/appointments");
+  assert.equal(phonePushOn(null), true);
+  assert.equal(phonePushOn({ servicePush: false }), false);
+});
+
+test("phone push: opt-out, no devices, send + event row, stale endpoint cleanup", async () => {
+  const sent = [], ddbCalls = [];
+  const cmd = Object.fromEntries(["QueryCommand", "DeleteCommand", "PutCommand", "UpdateCommand"].map((n) => [n, class { constructor(i) { this.n = n; this.i = i; } }]));
+  let devices = [];
+  const ddb = { send: async (c) => { ddbCalls.push(c); return c.n === "QueryCommand" ? { Items: devices } : {}; } };
+  const sns = { send: async (c) => { sent.push(c); if (c.i.TargetArn === "arn:aws:sns:x:dead") { const e = new Error("x"); e.name = "EndpointDisabledException"; throw e; } return { MessageId: "m1" }; } };
+  let prefs = { servicePush: false };
+  const pp = makePhonePush({ ddb, T: { mobileToken: "Tok", pushEvent: "Ev", user: "U" }, cmd, sns,
+    PublishCommand: class { constructor(i) { this.i = i; } }, DeleteEndpointCommand: class { constructor(i) { this.i = i; this.del = true; } },
+    prefsFor: async () => prefs, newId: () => "p_x" });
+  assert.equal((await pp.sendToCustomer("u1", "booked", { requestId: "r1" })).reason, "opted_out");
+  prefs = {};
+  assert.equal((await pp.sendToCustomer("u1", "booked", {})).reason, "no_devices");
+  assert.equal((await pp.sendToCustomer("u1", "nope", {})).reason, "no_template");
+  devices = [{ userId: "u1", token: "t1", platform: "ios", endpointArn: "arn:aws:sns:x:ok" }, { userId: "u1", token: "t2", platform: "android", endpointArn: "arn:aws:sns:x:dead" }];
+  const r = await pp.sendToCustomer("u1", "booked", { requestId: "r1" });
+  assert.deepEqual(r, { sent: 1, of: 2 });
+  assert.ok(sent.some((c) => c.del && c.i.EndpointArn === "arn:aws:sns:x:dead"));
+  assert.ok(ddbCalls.some((c) => c.n === "DeleteCommand" && c.i.Key.token === "t2"));
+  const evRows = ddbCalls.filter((c) => c.n === "PutCommand" && c.i.TableName === "Ev").map((c) => c.i.Item);
+  assert.equal(evRows.length, 2);
+  assert.equal(evRows[0].kind, "send");
+  assert.equal(evRows[0].campaignId, "svc_booked");
+  assert.ok(evRows.some((x) => x.status === "sent" && x.messageId === "m1"));
+});

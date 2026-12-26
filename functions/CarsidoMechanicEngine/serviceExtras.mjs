@@ -8,6 +8,7 @@
  *   email(kind, to, userId, p), getSecret(name), presignPut(key, type), presignGet(key), headObject(key),
  *   labelsOf(keys), formatLocalTime(iso, tz), writeRecord(row, job, now, opts), onRequestEnded(row, status, now),
  *   chargeLateFee?(requestId, reason, amount)  <- backend A (payments); absent = fee kept as "pending_charge"
+ *   phonePush?  makePhonePush(...) (phonePush.mjs): consumer-app push alongside web push
  */
 import { makeOffenders } from "./offenders.mjs";
 import { makeReminders } from "./reminders.mjs";
@@ -18,7 +19,15 @@ import { makePolicy } from "./policy.mjs";
 
 export function makeExtras(deps) {
   const webPush = makeWebPush({ ddb: deps.ddb, T: deps.T, cmd: deps.cmd, env: deps.env, getSecret: deps.getSecret });
-  const notifyCustomer = (id, kind, data) => webPush.sendToCustomer(id, kind, data);
+  // Every customer service update goes to the browser (web push) AND the consumer app (phone push,
+  // phonePush.mjs; deps.phonePush, absent in unit tests). Each side is best effort and never throws.
+  const notifyCustomer = async (id, kind, data) => {
+    const [web, phone] = await Promise.all([
+      webPush.sendToCustomer(id, kind, data),
+      deps.phonePush ? deps.phonePush.sendToCustomer(id, kind, data) : Promise.resolve(null),
+    ]);
+    return phone ? { ...web, phone } : web;
+  };
   const pushMechanic = (id, kind, payload) => deps.pushMechanic(id, kind, payload);
   const offenders = makeOffenders({ ddb: deps.ddb, T: deps.T, cmd: deps.cmd, loadAll: deps.loadAll, getProfile: deps.getProfile,
     notifyCustomer, pushMechanic, email: deps.email, displayFor: deps.displayFor, requestFee: deps.requestFee });

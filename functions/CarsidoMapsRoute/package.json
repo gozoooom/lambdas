@@ -1,0 +1,7 @@
+{
+  "name": "carsido-maps-route",
+  "version": "1.0.0",
+  "description": "Driving routes for the in-app maps (Amazon Location v2 CalculateRoutes via the function's IAM role). DEV only.",
+  "type": "module",
+  "main": "index.mjs"
+}

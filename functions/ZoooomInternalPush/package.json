@@ -1,0 +1,7 @@
+{
+  "name": "zoooom-internal-push",
+  "version": "1.0.0",
+  "description": "Staff push campaigns (consumer SNS APNs/FCM + mechanic Expo): audience, compose, test/schedule/send, delivery + engagement stats",
+  "type": "module",
+  "main": "index.mjs"
+}

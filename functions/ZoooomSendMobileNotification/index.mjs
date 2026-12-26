@@ -132,7 +132,11 @@ export const handler = async (event) => {
       ? JSON.parse(event.body)
       : event
 
-  const { userId, title = 'Test Notification', body = 'Push is working!', data = {} } = direct
+  // Signed-in app call (POST /push_notifications/test, Cognito): a user can only
+  // send a test to their OWN devices, whatever userId the body names.
+  const callerSub = event.requestContext?.authorizer?.claims?.sub
+  const { title = 'Test Notification', body = 'Push is working!', data = {} } = direct
+  const userId = callerSub || direct.userId
 
   if (!userId) {
     return { statusCode: 400, body: JSON.stringify({ error: 'userId is required' }) }

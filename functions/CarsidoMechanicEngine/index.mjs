@@ -716,7 +716,7 @@ async function settings(event, context, T, now) {
     "background-consent", "onboarding", "local-pricing", "set-hourly-rate", "guess-county"].includes(action)) {
     // Read-only: the county for a city/state (or ZIP) the mechanic already gave. No profile needed.
     if (action === "guess-county") {
-      return reply(200, await guessCounty({ city: str(body.city, 80), state: str(body.state, 2), zip: str(body.zip, 10) }));
+      return reply(200, guessCounty({ city: str(body.city, 80), state: str(body.state, 2), zip: str(body.zip, 10) }));
     }
     const ob = onboardingFor(T);
     if (action === "set-service-area") {

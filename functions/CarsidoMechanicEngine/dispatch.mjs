@@ -44,8 +44,8 @@ import { randomUUID } from "node:crypto";
 import { GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { canTransition, nextStep, REQUEST_FINAL, JOB_TRANSITIONS, withCustomerContext } from "./jobs.mjs";
 import { ratingView } from "./ratings.mjs";
-import { publicVehicle } from "./serviceRequests.mjs";
-export { publicVehicle };
+import { publicVehicle, approxLocation, offerView } from "./serviceRequests.mjs";
+export { publicVehicle, approxLocation, offerView };
 
 const iso = (t) => new Date(t).toISOString();
 
@@ -357,16 +357,7 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
         ExpressionAttributeValues: { ":m": mechanicUserId, ":a": fromIso, ":b": toIso },
       })),
     ]);
-    // A mechanic sees the job, the window and the address; never the customer's id or history.
-    const offerView = (o) => (o.kind === "service"
-      // Customer service request: ZIP + city only until booked, never the address or who.
-      ? { requestId: o.requestId, serviceType: o.request.serviceType, serviceTypes: o.request.serviceTypes, vehicleType: o.request.vehicleType,
-        zip: o.draft?.zip, city: o.draft?.city || null, vehicle: publicVehicle(o.draft?.vehicle), windowStart: o.request.windowStart,
-        windowEnd: o.request.windowEnd, arrivalAt: o.offerArrivalAt, notes: o.request.notes, offerExpiresAt: o.offerExpiresAt,
-        pricing: o.pricing ? { lines: o.pricing.lines.filter((l) => l.kind !== "voucher"), subtotal: o.pricing.subtotal } : null }
-      : { requestId: o.requestId, serviceType: o.request.serviceType, vehicleType: o.request.vehicleType,
-        addressLabel: o.request.addressLabel, location: o.request.location, windowStart: o.request.windowStart,
-        windowEnd: o.request.windowEnd, arrivalAt: o.offerArrivalAt, notes: o.request.notes, offerExpiresAt: o.offerExpiresAt });
+    // Booked jobs (own mechanic only) keep the exact address; offers go through offerView (ZIP/city + approx area).
     const done = (jobs.Items || []).filter((j) => j.status === "completed").map((j) => j.jobId);
     const rows = ratings && done.length ? await ratings.rowsForJobs(done) : {};
     const jobView = ({ customerUserId, timeline, ...j }) => ({

@@ -21,7 +21,7 @@
 import { createHmac } from "node:crypto";
 import {
   computeBill, billView, taxLineItems, serviceLinesOf, lateFeeCents, paymentView, piStatus, verifyStripeSignature,
-  allowedReturnUrl, connectView, toCents, toUsd,
+  allowedReturnUrl, connectView, toCents, toUsd, weekStartMs, mechanicNetUsd, payoutView, EARNED_STATUSES,
 } from "./payments.mjs";
 import { effectivePlan } from "./plans.mjs";
 import { voucherDecision } from "./serviceRequests.mjs";
@@ -273,6 +273,50 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
       return { http: 200, ...view, dashboardUrl };
     }
     return err(400, "unknown_action");
+  }
+
+  /**
+   * earnings-summary (Dec 26 2026): this week's take-home + recent payouts on the mechanic's OWN connected account.
+   * weekEarned = sum of mechanicNetUsd over this mechanic's completed service jobs whose charge succeeded since
+   * Monday 00:00 in their time zone (payment.chargedAt). payouts = Stripe payouts.list on the connected account
+   * (Stripe-Account header, limit 20; DEV = Stripe TEST mode). Not connected -> zeros. A Stripe failure keeps the
+   * earnings and answers payouts [] + payoutsUnavailable:true.
+   */
+  async function earningsSummary(profile, now) {
+    const acctId = profile?.stripeConnect?.accountId;
+    if (!acctId) return { connected: false, currency: "usd", weekEarned: 0, payouts: [] };
+    const weekStart = weekStartMs(now, profile.timeZone);
+    // A job charged this week may have started earlier (long jobs, charge retries): look back 14 days by start.
+    const jobs = [];
+    let ExclusiveStartKey;
+    do {
+      const r = await ddb.send(new QueryCommand({ TableName: T.job, IndexName: "MechanicStartIndex",
+        KeyConditionExpression: "mechanicUserId = :m AND startAt BETWEEN :a AND :b",
+        ExpressionAttributeValues: { ":m": profile.mechanicUserId, ":a": iso(weekStart - 14 * 86400000), ":b": iso(now + 86400000) }, ExclusiveStartKey }));
+      jobs.push(...(r.Items || []));
+      ExclusiveStartKey = r.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
+    let cents = 0;
+    const seen = new Set();
+    for (const j of jobs) {
+      if (j.kind !== "service" || j.status !== "completed" || j.mechanicUserId !== profile.mechanicUserId || !j.requestId || seen.has(j.requestId)) continue;
+      seen.add(j.requestId);
+      const row = await getRow(j.requestId);
+      const p = row?.payment;
+      if (!row || row.jobId !== j.jobId || !p || !EARNED_STATUSES.has(p.status)) continue;
+      const at = Date.parse(p.chargedAt);
+      if (!(at >= weekStart && at <= now)) continue;
+      cents += toCents(mechanicNetUsd(p));
+    }
+    let payouts = [], payoutsUnavailable = false;
+    const c = await cfg();
+    if (c) {
+      try {
+        const list = await stripe(c).get("/v1/payouts", { limit: 20 }, { account: acctId });
+        payouts = (list.data || []).map(payoutView);
+      } catch (e) { payoutsUnavailable = true; log.warn("payouts.list", e.code || e.message); }
+    } else payoutsUnavailable = true;
+    return { connected: true, currency: "usd", weekEarned: toUsd(cents), weekStart: iso(weekStart), payouts, ...(payoutsUnavailable ? { payoutsUnavailable } : {}) };
   }
 
   // ── gates ───────────────────────────────────────────────────────────────
@@ -1046,7 +1090,7 @@ export function makePayments({ ddb, T, cmd, loadAll, getProfile, stripeFor, secr
   });
 
   return {
-    cfg, on, customerHttp, mechanicSettings, customerGate, mechanicGate, connectRequired, chargesEnabled, previewBill, onQuoteSent, onBooked,
+    cfg, on, customerHttp, mechanicSettings, earningsSummary, customerGate, mechanicGate, connectRequired, chargesEnabled, previewBill, onQuoteSent, onBooked,
     decorateDetail, chargeOnComplete, lateFeeQuote, chargeLateFee, staffRefund, staffGet, webhook, devFixture, buildBill, hasCard, listCards,
     holds, retryChargeCore, devBudgetCheck,
   };

@@ -32,6 +32,7 @@
  */
 
 import { PREAUTH_DEFAULT, RETRY_DEFAULT, ALERTS_DEFAULT, validateHoldConfig } from "./preauth.mjs";
+import { localParts, zonedToUtc } from "./tz.mjs";
 
 export const PAYMENTS_DEFAULT = {
   provider: "stripe",
@@ -278,6 +279,35 @@ export function allowedReturnUrl(u, hosts) {
 export function connectReturnTarget(env, r) {
   const scheme = env === "prod" ? "carsidomechanic" : `carsidomechanic-${env}`;
   return `${scheme}://stripe-connect/${r === "refresh" ? "refresh" : "return"}`;
+}
+
+// ── mechanic earnings (POST /MechanicSettings {action:"earnings-summary"}, Dec 26 2026) ──────────
+const DOW = { mon: 0, tue: 1, wed: 2, thu: 3, fri: 4, sat: 5, sun: 6 };
+/** Monday 00:00 of the current week in the mechanic's time zone, as UTC ms (DST-safe). */
+export function weekStartMs(now, tz) {
+  const zone = tz || "America/Los_Angeles";
+  const p = localParts(now, zone);
+  const back = DOW[p.weekday] ?? 0;
+  const d = new Date(Date.UTC(p.y, p.mo - 1, p.d - back));
+  return zonedToUtc(d.toISOString().slice(0, 10), "00:00", zone);
+}
+export const EARNED_STATUSES = new Set(["charged", "partially_refunded", "refunded"]);
+/**
+ * What the mechanic keeps from one service charge, in dollars, from the request's `payment` map:
+ * charged - Carsido's application fee + Carsido's paid top-up transfer - refunds (before Stripe's
+ * own processing fee, which Stripe takes on the mechanic's account). 0 unless charged.
+ */
+export function mechanicNetUsd(payment) {
+  if (!payment || !EARNED_STATUSES.has(payment.status)) return 0;
+  const top = payment.carsidoTransfer?.status === "paid" ? toCents(payment.carsidoTransfer.amount) : 0;
+  const c = toCents(payment.amount) - toCents(payment.applicationFee) + top - toCents(payment.refundedAmount);
+  return toUsd(Math.max(0, c));
+}
+/** A Stripe Payout object as the app sees it (dollars, ISO dates). */
+export function payoutView(p) {
+  return { id: p.id, amount: toUsd(p.amount || 0), status: p.status || null,
+    arrivalDate: p.arrival_date ? new Date(p.arrival_date * 1000).toISOString() : null,
+    createdAt: p.created ? new Date(p.created * 1000).toISOString() : null };
 }
 
 /** Connect status as the mechanic app sees it, from a Stripe Account object. */

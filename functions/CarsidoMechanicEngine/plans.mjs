@@ -89,3 +89,13 @@ export function customerFeeLines(subtotalUsd, taxUsd, fees, now) {
   const customerPays = round(subtotalUsd + lines.filter((l) => !l.absorbedByCarsido).reduce((s, l) => s + l.amountUsd, 0));
   return { lines, customerPaysUsd: customerPays, sample: !!cfg.sample, config: { key: "customerFees", version: fees.version } };
 }
+
+/**
+ * acknowledge-fees (Dec 26 2026): the mechanic confirmed they read the fee screen of version `version`.
+ * Returns {set: {feesAcknowledgedAt, feesVersion}} or {error}. Version: 1-40 chars of [A-Za-z0-9._-].
+ */
+export function feesAckInput(b, now) {
+  const v = typeof b?.version === "string" ? b.version.trim() : "";
+  if (!/^[A-Za-z0-9._-]{1,40}$/.test(v)) return { error: "version: a short string (1-40 letters, digits, . _ -)" };
+  return { set: { feesAcknowledgedAt: new Date(now).toISOString(), feesVersion: v } };
+}

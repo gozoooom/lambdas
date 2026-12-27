@@ -1729,3 +1729,53 @@ test("phone push: opt-out, no devices, send + event row, stale endpoint cleanup"
   assert.equal(evRows[0].campaignId, "svc_booked");
   assert.ok(evRows.some((x) => x.status === "sent" && x.messageId === "m1"));
 });
+
+// ══ Dec 26 2026: address privacy before a mechanic accepts ══
+import { approxLocation, offerView as dispatchOfferView } from "./serviceRequests.mjs";
+
+test("privacy: approxLocation rounds to ~1 km and flags it; junk -> null", () => {
+  assert.deepEqual(approxLocation({ lat: 37.759912, lng: -122.414834 }), { lat: 37.76, lng: -122.41, approximate: true });
+  assert.equal(approxLocation(null), null);
+  assert.equal(approxLocation({ lat: "37", lng: 1 }), null);
+  assert.equal(approxLocation({ lat: NaN, lng: 1 }), null);
+});
+
+test("privacy: an offer (any kind) carries no street address, no addressLabel, only the rounded area", () => {
+  const legacy = dispatchOfferView({ requestId: "req_1", status: "offered", offerArrivalAt: "2027-01-12T18:00:00Z", offerExpiresAt: "2027-01-12T17:30:00Z",
+    request: { serviceType: "oil_change", vehicleType: "car", addressLabel: "123 Secret St, San Francisco", location: { lat: 37.759912, lng: -122.414834 },
+      windowStart: "2027-01-12T18:00:00Z", windowEnd: "2027-01-12T20:00:00Z", notes: "gate code 4411" } });
+  assert.equal(legacy.addressLabel, undefined);
+  assert.deepEqual(legacy.location, { lat: 37.76, lng: -122.41, approximate: true });
+  assert.doesNotMatch(JSON.stringify(legacy), /Secret St|37\.7599|122\.4148/);
+
+  const svc = dispatchOfferView({ requestId: "srq_1", kind: "service", status: "offered", offerArrivalAt: "2027-01-12T18:00:00Z", offerExpiresAt: "x",
+    request: { serviceType: "oil_change", serviceTypes: ["oil_change"], location: { lat: 37.76531, lng: -122.39771 }, windowStart: "a", windowEnd: "b" },
+    privateAddress: { address: "1 Hidden Ave", addressNotes: "blue door" }, customerUserId: "cust-secret", customerFirstName: "Ann",
+    draft: { zip: "94107", city: "San Francisco", vehicle: { year: 2020, make: "Honda", model: "Civic", vin: "1HGCM82633A004352" } },
+    pricing: { lines: [{ label: "Oil", kind: "labor", amount: 60 }, { label: "Voucher", kind: "voucher", amount: -25 }], subtotal: 60 } });
+  assert.equal(svc.zip, "94107"); assert.equal(svc.city, "San Francisco");
+  assert.deepEqual(svc.location, { lat: 37.77, lng: -122.4, approximate: true });
+  assert.doesNotMatch(JSON.stringify(svc), /Hidden|blue door|cust-secret|Ann|1HGCM|voucher/i);
+});
+
+test("privacy: quoteRequests[] carry ZIP + city + rounded area, never the address", async () => {
+  const tables = {};
+  const { ddb: base, cmd } = memDdb(tables);
+  const row = { requestId: "srq_p", kind: "service", status: "awaiting_quote", openOffer: "q", offerExpiresAt: "2027-01-13T00:00:00Z", createdAt: "2027-01-12T00:00:00Z",
+    customerUserId: "cust-secret", customerFirstName: "Ann", privateAddress: { address: "9 Quiet Ln", addressNotes: "side gate" },
+    request: { serviceType: "diagnostics", location: { lat: 37.765312, lng: -122.397711 } },
+    draft: { zip: "94107", city: "San Francisco", serviceTypes: ["diagnostics"], vehicle: { year: 2018, make: "Ford", model: "F-150", vin: "1FTFW1E50JFA00000" },
+      windowStart: "2027-01-12T18:00:00Z", windowEnd: "2027-01-12T20:00:00Z" }, quotes: {} };
+  const ddb = { async send(c) {
+    if (c instanceof cmd.QueryCommand) return { Items: [{ mechanicUserId: "m1", requestId: "srq_p", status: "invited", createdAt: "2027-01-12T00:00:00Z", expiresAt: "2027-01-13T00:00:00Z" }] };
+    if (c instanceof cmd.BatchGetCommand) return { Responses: { R: [row] } };
+    return base.send(c);
+  } };
+  const svc = makeServiceRequests({ ddb, T: { request: "R", job: "J", quoteInvite: "QI" }, cmd, loadAll: async () => ({}), getProfile: async () => null,
+    dispatcher: () => null, runMatch: async () => ({}), push: async () => {}, email: async () => {}, photoUrl: null, coverage: {}, county: () => null });
+  const out = await svc.quoteRequestsFor("m1", Date.parse("2027-01-12T01:00:00Z"));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].zip, "94107"); assert.equal(out[0].city, "San Francisco");
+  assert.deepEqual(out[0].location, { lat: 37.77, lng: -122.4, approximate: true });
+  assert.doesNotMatch(JSON.stringify(out), /Quiet Ln|side gate|cust-secret|Ann|1FTFW|37\.7653/);
+});

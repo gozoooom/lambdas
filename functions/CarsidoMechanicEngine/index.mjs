@@ -44,6 +44,9 @@
  *        | send-quote {requestId, lines[], diagnosticOnly, slotStart, slotEnd, note?, idempotencyKey?}
  *        | decline-request {requestId, reason} | ask-question {requestId, text}
  *        | request-change {jobId, lines[], note}        GET also returns quoteRequests[] (ZIP + city only)
+ *        ADDRESS PRIVACY (Dec 26 2026): before a mechanic is booked, offers[] and quoteRequests[] carry no street
+ *        address and no addressLabel: ZIP + city + `location` rounded to 2 decimals (~1 km, approximate:true).
+ *        Only jobs[] (the mechanic's own booked jobs) carry the exact address. Pushes: service + time only.
  *   GET|POST /ServiceRequests                  CUSTOMER COGNITO (CognitoCustomerAuthorizer + customerAuth.mjs).
  *        GET [?requestId=] | POST {action: price-preview | submit | accept-quote | decline-quote
  *        | approve-change | cancel | reschedule | answer}. Contract: REQUESTS-CONTRACT.md.
@@ -67,6 +70,11 @@
  *                     | retry {requestId} | payment-action {requestId, kind?}.  /ServiceRequests detail adds bill + payment;
  *                     submit / accept-quote -> 402 card_required without a saved card (payments.requireCardToSubmit)
  *   /MechanicSettings  connect-onboarding-link {returnUrl, refreshUrl} | connect-status (Stripe Connect Express)
+ *   /MechanicSettings  earnings-summary -> {connected, currency:"usd", weekEarned, weekStart, payouts:[{id, amount, status,
+ *                      arrivalDate, createdAt}], payoutsUnavailable?}  (Dec 26 2026, app redesign) weekEarned = the caller's
+ *                      own take-home from completed, charged service jobs since Monday 00:00 in their time zone;
+ *                      payouts = Stripe payouts on THEIR connected account (limit 20). Not connected -> zeros.
+ *                      | acknowledge-fees {version} -> {profile} stores feesAcknowledgedAt + feesVersion (profileView has both)
  *   /MechanicJobs      accept-offer / send-quote -> 409 payments_not_set_up unless Connect chargesEnabled
  *   POST /StripeConnectWebhook  PUBLIC, Stripe-signature verified (connected-account events)
  *   GET  /MechanicConnectReturn?r=return|refresh  PUBLIC. 302 -> carsidomechanic-<env>://stripe-connect/<r>
@@ -132,7 +140,7 @@ import { KMSClient, EncryptCommand, DecryptCommand } from "@aws-sdk/client-kms";
 import { jobsToIcs } from "./ics.mjs";
 import { verifiedCaller, envFromContext } from "./mechanicAuth.mjs";
 import { loadConfig, loadAll, putConfig, validateConfig, getConfigVersion } from "./config.mjs";
-import { effectivePlan } from "./plans.mjs";
+import { effectivePlan, feesAckInput } from "./plans.mjs";
 import { match, listingArea, effectiveArea } from "./engine.mjs";
 import { isValidTimeZone } from "./tz.mjs";
 import { DEFAULT_CONFIG, CONFIG_KEYS } from "./defaults.mjs";
@@ -318,13 +326,14 @@ function profileView(p) {
   const { mechanicUserId, masterMechanicId, bookingMode, takingJobs, timeZone, weeklyHours, dailyJobLimit,
     gapMinutes, homeBase, serviceRadiusMiles, jobsRadiusLimitMiles, vehicleTypes, tools, typicalMinutes, locationConsent,
     capabilities, plan, standing, joinedAt, updatedAt, serviceState, serviceCountyFips, serviceCountyName,
-    eligibleClasses, level, badges, hourlyRate, locationSharing } = p;
+    eligibleClasses, level, badges, hourlyRate, locationSharing, feesAcknowledgedAt, feesVersion } = p;
   return { mechanicUserId, masterMechanicId, bookingMode, takingJobs: !!takingJobs, timeZone, weeklyHours,
     dailyJobLimit, gapMinutes, homeBase, serviceRadiusMiles, jobsRadiusLimitMiles: jobsRadiusLimitMiles ?? null,
     vehicleTypes, tools, typicalMinutes, locationConsent: !!locationConsent, capabilities: capabilities || {}, plan, standing: standing || "active",
     joinedAt, updatedAt, serviceState: serviceState || null, serviceCountyFips: serviceCountyFips || null,
     serviceCountyName: serviceCountyName || null, eligibleClasses: eligibleClasses || [], level: level || "new",
     badges: badges || [], hourlyRate: hourlyRate ?? null,
+    feesAcknowledgedAt: feesAcknowledgedAt || null, feesVersion: feesVersion || null,
     locationSharing: locationSharing ? { enabled: !!locationSharing.enabled, consentVersion: locationSharing.consentVersion || null, at: locationSharing.at || null }
       : { enabled: false, consentVersion: null, at: null } };
 }
@@ -621,6 +630,21 @@ async function settings(event, context, T, now) {
     return reply(http, rest);
   }
 
+  // Dec 26 2026 (app redesign): this week's take-home + recent Stripe payouts, the caller's OWN account only.
+  if (action === "earnings-summary") {
+    const p0 = await getProfile(T, caller.userId);
+    const r = await paymentsFor(T).earningsSummary(p0, now);
+    return reply(200, r);
+  }
+
+  // Dec 26 2026: the mechanic read the fee screen. Creates the profile like set-service-area if missing.
+  if (action === "acknowledge-fees") {
+    const a = feesAckInput(body, now);
+    if (a.error) return reply(400, { error: "invalid_version", detail: a.error });
+    const p = await upsertProfile(T, caller, masterMechanicId, a.set, now);
+    return reply(200, { profile: profileView(p) });
+  }
+
   if (action === "update-settings") {
     const { set, err } = validateSettings(body, eng);
     if (err.length) return reply(400, { error: "invalid_settings", details: err });
@@ -800,7 +824,8 @@ async function settings(event, context, T, now) {
   return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan", "register-device", "unregister-device", "add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link", "connect-google", "connect-microsoft",
     "set-service-area", "credential-upload-url", "add-credential", "remove-credential", "skip-credentials", "background-consent",
     "onboarding", "local-pricing", "set-hourly-rate", "guess-county", "kyc-start", "kyc-upload", "kyc-liveness", "kyc-run", "kyc-skip",
-    "photo-use-verification", "photo-upload-url", "photo-submit"] });
+    "photo-use-verification", "photo-upload-url", "photo-submit", "set-location-sharing", "connect-onboarding-link", "connect-status",
+    "earnings-summary", "acknowledge-fees"] });
 }
 
 // ── HTTP: /MechanicCalendar (public, token-checked) ─────────────────────────

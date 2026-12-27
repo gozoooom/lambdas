@@ -26,7 +26,7 @@ import { randomUUID, createHash } from "node:crypto";
 import {
   OTHER, requestIdFor, serviceRecordIdFor, consumerServices, pricingMode, priceInstant, voucherStatus, newVoucher,
   voucherDecision, withVoucher, validateDraft, instantWindowErrors, validateLines, nextQuote, acceptError, slotError,
-  liveQuotes, customerStatus, QUOTE_OPEN, mechanicQuoteStatus, firstNameOf, publicVehicle,
+  liveQuotes, customerStatus, QUOTE_OPEN, mechanicQuoteStatus, firstNameOf, publicVehicle, approxLocation,
 } from "./serviceRequests.mjs";
 import { deriveStats } from "./ratings.mjs";
 import { formatLocalTime } from "./push.mjs";
@@ -708,7 +708,8 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
         vehicle: publicVehicle(row.draft.vehicle),
         intake: { services: row.draft.serviceTypes, symptom: row.draft.symptom || null, onset: row.draft.onset || null, when: row.draft.when || [],
           codes: row.draft.codes || [], parts: row.draft.parts, notes: row.draft.notes || null, safetyFlags: row.draft.safetyFlags || [] },
-        zip: row.draft.zip, city: row.draft.city || null,
+        // Before booking: ZIP + city + the area rounded to ~1 km (approxLocation), never the address.
+        zip: row.draft.zip, city: row.draft.city || null, location: approxLocation(row.request?.location),
         windowStart: row.draft.windowStart, windowEnd: row.draft.windowEnd, slotLabel: row.draft.slotLabel || null, status,
         questions: (row.questions || []).filter((x) => x.from === "customer" || x.mechanicUserId === mechanicUserId).map((x) => ({ at: x.at, from: x.from, text: x.text })),
         myQuote: q ? { version: q.version, status: myQuoteStatus, lines: q.lines, total: q.total, diagnosticOnly: !!q.diagnosticOnly,

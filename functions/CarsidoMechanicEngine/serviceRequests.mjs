@@ -237,6 +237,32 @@ export function publicVehicle(v) {
   return { year: v.year ?? null, make: v.make || null, model: v.model || null, mileage: v.mileage ?? null };
 }
 
+/**
+ * ADDRESS PRIVACY BEFORE ACCEPTANCE (Dec 26 2026). Every offer / quote-request view a mechanic
+ * sees before they are booked carries only this: the location rounded to 2 decimals (~1 km,
+ * flagged approximate). Enough for "6 mi" and a rough map pin, never the house. Only the booked
+ * job, seen by its own mechanic, carries the exact address and location.
+ */
+export function approxLocation(loc) {
+  if (!loc || typeof loc.lat !== "number" || typeof loc.lng !== "number" || !Number.isFinite(loc.lat) || !Number.isFinite(loc.lng)) return null;
+  const r = (x) => Math.round(x * 100) / 100;
+  return { lat: r(loc.lat), lng: r(loc.lng), approximate: true };
+}
+
+/**
+ * An OFFER as the offered mechanic sees it, before they accept (Dec 26 2026: address privacy for
+ * every request kind). No street address, no addressLabel, no customer id: ZIP + city when known
+ * and the location rounded to ~1 km (approxLocation). The booked job (dispatch.mjs bookFor) carries the rest.
+ */
+export function offerView(o) {
+  const base = { requestId: o.requestId, serviceType: o.request.serviceType, vehicleType: o.request.vehicleType,
+    location: approxLocation(o.request.location), windowStart: o.request.windowStart, windowEnd: o.request.windowEnd,
+    arrivalAt: o.offerArrivalAt, notes: o.request.notes, offerExpiresAt: o.offerExpiresAt };
+  if (o.kind !== "service") return { ...base, zip: o.request.zip || null, city: o.request.city || null };
+  return { ...base, serviceTypes: o.request.serviceTypes, zip: o.draft?.zip, city: o.draft?.city || null, vehicle: publicVehicle(o.draft?.vehicle),
+    pricing: o.pricing ? { lines: o.pricing.lines.filter((l) => l.kind !== "voucher"), subtotal: o.pricing.subtotal } : null };
+}
+
 // ── status ──────────────────────────────────────────────────────────────────
 /**
  * The customer-facing status (contract), from the request row + its job.

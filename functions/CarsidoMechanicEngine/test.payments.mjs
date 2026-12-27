@@ -257,3 +257,93 @@ test("store: completion charges ONCE per request (direct charge, fee + transfer)
   assert.equal(row.payment.status, "charged"); assert.equal(row.payment.amount, 65.13);
   assert.equal(row.bills.completion.configVersion.payments, 3);
 });
+
+// ══ Dec 26 2026: earnings-summary + acknowledge-fees ══
+import { weekStartMs, mechanicNetUsd, payoutView } from "./payments.mjs";
+import { feesAckInput } from "./plans.mjs";
+
+test("earnings: the week starts Monday 00:00 in the mechanic's zone (DST-safe)", () => {
+  // Sat 2027-01-16 10:00 LA -> Mon 2027-01-11 00:00 LA = 08:00Z
+  assert.equal(new Date(weekStartMs(Date.parse("2027-01-16T18:00:00Z"), "America/Los_Angeles")).toISOString(), "2027-01-11T08:00:00.000Z");
+  // Monday 00:30 LA is in the same week it starts
+  assert.equal(new Date(weekStartMs(Date.parse("2027-01-11T08:30:00Z"), "America/Los_Angeles")).toISOString(), "2027-01-11T08:00:00.000Z");
+  // Sunday 23:30 LA still belongs to the week before (Mon Jan 4)
+  assert.equal(new Date(weekStartMs(Date.parse("2027-01-11T07:30:00Z"), "America/Los_Angeles")).toISOString(), "2027-01-04T08:00:00.000Z");
+  // New York, across the March DST change: Mon Mar 8 2027 00:00 EST = 05:00Z
+  assert.equal(new Date(weekStartMs(Date.parse("2027-03-14T16:00:00Z"), "America/New_York")).toISOString(), "2027-03-08T05:00:00.000Z");
+});
+
+test("earnings: mechanic net = charged - Carsido fee + paid top-up - refunds; nothing unless charged", () => {
+  assert.equal(mechanicNetUsd({ status: "charged", amount: 65.13, applicationFee: 0, carsidoTransfer: { status: "paid", amount: 22 } }), 87.13);
+  assert.equal(mechanicNetUsd({ status: "charged", amount: 100, applicationFee: 4, carsidoTransfer: { status: "failed", amount: 22 } }), 96);
+  assert.equal(mechanicNetUsd({ status: "partially_refunded", amount: 100, applicationFee: 4, refundedAmount: 30 }), 66);
+  assert.equal(mechanicNetUsd({ status: "refunded", amount: 100, applicationFee: 4, refundedAmount: 100 }), 0);
+  assert.equal(mechanicNetUsd({ status: "failed", amount: 100 }), 0);
+  assert.equal(mechanicNetUsd(null), 0);
+  assert.deepEqual(payoutView({ id: "po_1", amount: 12345, status: "paid", arrival_date: 1799999999, created: 1799990000 }),
+    { id: "po_1", amount: 123.45, status: "paid", arrivalDate: new Date(1799999999000).toISOString(), createdAt: new Date(1799990000000).toISOString() });
+});
+
+function earningsHarness({ profile, stripeImpl, payments = { value: { ...PAYMENTS_DEFAULT, enabled: true }, version: 1 } }) {
+  const { ddb: base, t, cmd } = fakeStore();
+  const jobs = [];
+  const ddb = { async send(c) {
+    if (c.kind === "QueryCommand" && c.input.IndexName === "MechanicStartIndex") {
+      const v = c.input.ExpressionAttributeValues;
+      return { Items: jobs.filter((j) => j.mechanicUserId === v[":m"] && j.startAt >= v[":a"] && j.startAt <= v[":b"]) };
+    }
+    return base.send(c);
+  } };
+  const T = { env: "dev", payment: "CarsidoServicePayment_dev", request: "CarsidoMechanicRequest_dev", profile: "CarsidoMechanicProfile_dev", job: "J" };
+  const calls = [];
+  const stripe = { async get(p, q, o) { calls.push([p, q, o]); return stripeImpl(p, q, o); }, async post() { throw new Error("no posts"); } };
+  const pay = makePayments({ ddb, T, cmd, loadAll: async (ks) => Object.fromEntries(ks.map((k) => [k, k === "payments" ? payments : null])),
+    getProfile: async () => profile, stripeFor: () => stripe, secretFor: async () => "x", sendEmail: async () => {}, lookupZip: () => null, quoteIdFor: () => "q", log: { warn() {} } });
+  const putRow = (row) => t.set(`CarsidoMechanicRequest_dev|${JSON.stringify([["requestId", row.requestId]])}`, row);
+  return { pay, jobs, putRow, calls };
+}
+
+test("earnings-summary: this week's charged jobs of THIS mechanic only + payouts from their connected account", async () => {
+  const profile = { mechanicUserId: "m1", timeZone: "America/Los_Angeles", stripeConnect: { accountId: "acct_m1", chargesEnabled: true } };
+  const h = earningsHarness({ profile, stripeImpl: (p) => (p === "/v1/payouts"
+    ? { data: [{ id: "po_2", amount: 8713, status: "in_transit", arrival_date: 1799999999, created: 1799990000 }, { id: "po_1", amount: 5000, status: "paid", arrival_date: 1799000000, created: 1798990000 }] } : {}) });
+  const now = Date.parse("2027-01-16T18:00:00Z"); // Sat; week from Mon 2027-01-11 08:00Z
+  const job = (id, startAt, extra = {}) => ({ jobId: `job_${id}`, requestId: `srq_${id}`, mechanicUserId: "m1", kind: "service", status: "completed", startAt, ...extra });
+  h.jobs.push(job("a", "2027-01-12T18:00:00Z"), job("b", "2027-01-10T18:00:00Z"), job("c", "2027-01-08T18:00:00Z"), job("d", "2027-01-13T18:00:00Z"),
+    job("e", "2027-01-14T18:00:00Z", { status: "booked" }), job("f", "2027-01-14T19:00:00Z", { mechanicUserId: "m2" }));
+  h.putRow({ requestId: "srq_a", jobId: "job_a", payment: { status: "charged", amount: 65.13, applicationFee: 0, carsidoTransfer: { status: "paid", amount: 22 }, chargedAt: "2027-01-12T20:00:00Z" } });
+  // started last week, charge succeeded this week (retry): counts
+  h.putRow({ requestId: "srq_b", jobId: "job_b", payment: { status: "partially_refunded", amount: 100, applicationFee: 4, refundedAmount: 30, chargedAt: "2027-01-11T09:00:00Z" } });
+  // charged last week: not this week
+  h.putRow({ requestId: "srq_c", jobId: "job_c", payment: { status: "charged", amount: 50, applicationFee: 0, chargedAt: "2027-01-08T20:00:00Z" } });
+  // charge failed: nothing earned
+  h.putRow({ requestId: "srq_d", jobId: "job_d", payment: { status: "failed", amount: 80 } });
+  h.putRow({ requestId: "srq_e", jobId: "job_e", payment: { status: "charged", amount: 999, chargedAt: "2027-01-14T20:00:00Z" } });
+  h.putRow({ requestId: "srq_f", jobId: "job_f", payment: { status: "charged", amount: 999, chargedAt: "2027-01-14T20:00:00Z" } });
+  const r = await h.pay.earningsSummary(profile, now);
+  assert.equal(r.connected, true); assert.equal(r.currency, "usd");
+  assert.equal(r.weekEarned, 153.13); // 87.13 + 66
+  assert.equal(r.weekStart, "2027-01-11T08:00:00.000Z");
+  assert.deepEqual(r.payouts.map((p) => [p.id, p.amount, p.status]), [["po_2", 87.13, "in_transit"], ["po_1", 50, "paid"]]);
+  assert.equal(typeof r.payouts[0].arrivalDate, "string"); assert.equal(typeof r.payouts[0].createdAt, "string");
+  assert.deepEqual(h.calls, [["/v1/payouts", { limit: 20 }, { account: "acct_m1" }]]); // Stripe-Account = their own account
+  assert.equal(r.payoutsUnavailable, undefined);
+});
+
+test("earnings-summary: not connected -> zeros, no Stripe call; Stripe down -> earnings kept, payouts empty", async () => {
+  const h0 = earningsHarness({ profile: null, stripeImpl: () => { throw new Error("should not be called"); } });
+  assert.deepEqual(await h0.pay.earningsSummary({ mechanicUserId: "m1" }, Date.now()), { connected: false, currency: "usd", weekEarned: 0, payouts: [] });
+  assert.deepEqual(await h0.pay.earningsSummary(null, Date.now()), { connected: false, currency: "usd", weekEarned: 0, payouts: [] });
+  assert.equal(h0.calls.length, 0);
+  const profile = { mechanicUserId: "m1", stripeConnect: { accountId: "acct_m1" } };
+  const h1 = earningsHarness({ profile, stripeImpl: () => { throw Object.assign(new Error("boom"), { code: "api_error" }); } });
+  const r = await h1.pay.earningsSummary(profile, Date.parse("2027-01-16T18:00:00Z"));
+  assert.equal(r.connected, true); assert.equal(r.weekEarned, 0); assert.deepEqual(r.payouts, []); assert.equal(r.payoutsUnavailable, true);
+});
+
+test("acknowledge-fees: short version string stored with an ISO time; bad versions refused", () => {
+  const now = Date.parse("2027-01-12T18:00:00Z");
+  assert.deepEqual(feesAckInput({ version: " 2026-12-26.v1 " }, now), { set: { feesAcknowledgedAt: "2027-01-12T18:00:00.000Z", feesVersion: "2026-12-26.v1" } });
+  for (const v of [undefined, "", 12, "x".repeat(41), "has space", "<script>"]) assert.ok(feesAckInput({ version: v }, now).error, String(v));
+  assert.ok(feesAckInput(null, now).error);
+});

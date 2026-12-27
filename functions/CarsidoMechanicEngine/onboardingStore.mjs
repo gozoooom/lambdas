@@ -201,8 +201,22 @@ export function makeOnboarding({ ddb, T, loadAll, getProfile, cmd }) {
   }
 
   /** Everything the onboarding screens need, in one object. */
+  /** A new mechanic (no profile yet): the "not started" view, read-only, no writes. */
+  async function blankState(now) {
+    const p = {};
+    const cfg = await loadAll(["stateRules", "credentials", "levels", "activation", "identity"]);
+    const el = eligibility({ stateRules: cfg.stateRules.value, state: null, credentials: [], backgroundCheck: null, now,
+      identityVerified: false, identityRequiredFor: cfg.identity.value.requiredForClasses });
+    const lv = computeLevel({ levels: cfg.levels.value, profile: p, credentials: [], now });
+    const bd = badges({ credentials: [], backgroundCheck: null, credentialTypes: cfg.credentials.value.types, now });
+    return { profile: p, credentials: [], eligibility: el, level: lv, badges: bd, activationStep: null, activationResult: null, config: cfg };
+  }
+
   async function view(mechanicUserId, now, photoUrl = async () => null) {
-    const r = await refresh(mechanicUserId, now);
+    let r = await refresh(mechanicUserId, now);
+    // Get verified is where the profile is created ("Where you work"), so a mechanic with no
+    // profile yet must still get a view, or the screen can never load for them.
+    if (r.error === "no_profile") r = await blankState(now);
     if (r.error) return r;
     const { profile: p, credentials: creds, eligibility: el, level: lv, badges: bd, config: cfg } = r;
     const rule = p.serviceState ? stateRule(cfg.stateRules.value, p.serviceState) : null;

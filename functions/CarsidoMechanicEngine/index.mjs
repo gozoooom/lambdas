@@ -598,7 +598,7 @@ async function settings(event, context, T, now) {
       capabilityCatalog: [...new Set(Object.values(services.value).map((s) => s.capability))].sort(),
       calendars: p ? (await calendarsFor(T).list(caller.userId)).map(calendarView) : [],
       calendarFeed: p?.calendarFeedToken ? feedLinks(event, caller.userId, p.calendarFeedToken) : null,
-      onboarding: p ? await obView(T, caller.userId, now) : null,
+      onboarding: await obView(T, caller.userId, now),
       payments: p?.stripeConnect ? { connected: true, chargesEnabled: !!p.stripeConnect.chargesEnabled, payoutsEnabled: !!p.stripeConnect.payoutsEnabled,
         detailsSubmitted: !!p.stripeConnect.detailsSubmitted, requirementsDue: p.stripeConnect.requirementsDue || [] } : { connected: false, chargesEnabled: false },
     });
@@ -727,9 +727,9 @@ async function settings(event, context, T, now) {
       return reply(200, { onboarding: await obView(T, caller.userId, now) });
     }
     const p0 = await getProfile(T, caller.userId);
+    if (action === "onboarding") return reply(200, { onboarding: await obView(T, caller.userId, now) });
     if (!p0 && action !== "local-pricing") return reply(409, { error: "finish_setup_first", missing: ["serviceState"] });
     let r;
-    if (action === "onboarding") return reply(200, { onboarding: await obView(T, caller.userId, now) });
     if (action === "credential-upload-url") r = await ob.uploadUrl(caller.userId, str(body.contentType, 40));
     else if (action === "add-credential") {
       r = await ob.addCredential(p0, body, now);

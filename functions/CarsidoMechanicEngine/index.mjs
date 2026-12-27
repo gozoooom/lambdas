@@ -164,6 +164,7 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { SecretsManagerClient, GetSecretValueCommand } from "@aws-sdk/client-secrets-manager";
 import { SNSClient, PublishCommand, DeleteEndpointCommand } from "@aws-sdk/client-sns";
 import { makePhonePush } from "./phonePush.mjs";
+import { guessCounty } from "./geoCounty.mjs";
 
 const REGION = process.env.AWS_REGION || "us-west-2";
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: REGION }), {
@@ -712,7 +713,11 @@ async function settings(event, context, T, now) {
 
   // ── onboarding: service area, credentials, background check, local rate ──
   if (["set-service-area", "credential-upload-url", "add-credential", "remove-credential", "skip-credentials",
-    "background-consent", "onboarding", "local-pricing", "set-hourly-rate"].includes(action)) {
+    "background-consent", "onboarding", "local-pricing", "set-hourly-rate", "guess-county"].includes(action)) {
+    // Read-only: the county for a city/state (or ZIP) the mechanic already gave. No profile needed.
+    if (action === "guess-county") {
+      return reply(200, await guessCounty({ city: str(body.city, 80), state: str(body.state, 2), zip: str(body.zip, 10) }));
+    }
     const ob = onboardingFor(T);
     if (action === "set-service-area") {
       // Creates the profile on first call: this is the first onboarding step.
@@ -794,7 +799,7 @@ async function settings(event, context, T, now) {
 
   return reply(400, { error: "unknown_action", actions: ["update-settings", "set-taking-jobs", "update-location", "set-capabilities", "choose-plan", "register-device", "unregister-device", "add-calendar", "remove-calendar", "sync-calendars", "calendar-feed-link", "connect-google", "connect-microsoft",
     "set-service-area", "credential-upload-url", "add-credential", "remove-credential", "skip-credentials", "background-consent",
-    "onboarding", "local-pricing", "set-hourly-rate", "kyc-start", "kyc-upload", "kyc-liveness", "kyc-run", "kyc-skip",
+    "onboarding", "local-pricing", "set-hourly-rate", "guess-county", "kyc-start", "kyc-upload", "kyc-liveness", "kyc-run", "kyc-skip",
     "photo-use-verification", "photo-upload-url", "photo-submit"] });
 }
 

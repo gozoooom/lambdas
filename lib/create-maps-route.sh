@@ -3,7 +3,10 @@
 # create-maps-route.sh   (DEV ONLY, idempotent)
 #
 # CarsidoMapsRoute: driving routes for the in-app maps (consumer + mechanic apps).
-#   - role CarsidoMapsRouteRole: geo-routes:CalculateRoutes on provider/default + its own logs. Nothing else.
+#   - routes from the Google Routes API (owner decision Dec 27 2026: no Amazon Location)
+#   - secret carsido/maps/google-routes = {"apiKey":"..."}; created with an EMPTY key the
+#     owner fills in (never overwritten here). Empty key -> the route answers 502 unavailable.
+#   - role CarsidoMapsRouteRole: GetSecretValue on that secret only + its own logs. Nothing else.
 #   - function CarsidoMapsRoute (nodejs22.x) from functions/CarsidoMapsRoute, $LATEST
 #   - alias Dev -> $LATEST (the gateways call :Dev, like every other route there; there is
 #     NO Staging/Prod alias, so a staging/prod stage deploy cannot reach it)
@@ -12,14 +15,21 @@
 #       consumer gateway 4mtzppkye5, authorizer e2tphp (CognitoAuthorizerDev), stages Dev + dev
 #       mechanic gateway h7g4lqgvof, CognitoMechanicAuthorizer, stage dev only
 #   - one invoke grant per gateway
-# The apps' map key is tile-only (geo-maps:GetTile); routing never uses a key.
+# The apps never hold the routing key.
 set -euo pipefail
 REGION="${AWS_REGION:-us-west-2}"; ACCT=754623618539
 FN=CarsidoMapsRoute; ROLE=CarsidoMapsRouteRole
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SECRET=carsido/maps/google-routes
+
+aws secretsmanager describe-secret --secret-id $SECRET --region $REGION >/dev/null 2>&1 \
+  || aws secretsmanager create-secret --name $SECRET --region $REGION \
+       --description "Google Routes API server key for CarsidoMapsRoute (dev). Owner fills in." \
+       --secret-string '{"apiKey":""}' --tags Key=app,Value=carsido-maps --query ARN --output text
+echo "✓ secret $SECRET (value never printed)"
 
 if ! aws iam get-role --role-name $ROLE >/dev/null 2>&1; then
-  aws iam create-role --role-name $ROLE --description "CarsidoMapsRoute: CalculateRoutes only" \
+  aws iam create-role --role-name $ROLE --description "CarsidoMapsRoute: Google routes key secret + logs only" \
     --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}' \
     --tags Key=app,Value=carsido-maps --query Role.Arn --output text
   sleep 10
@@ -28,7 +38,8 @@ aws iam put-role-policy --role-name $ROLE --policy-name least-privilege --policy
 {"Version":"2012-10-17","Statement":[
  {"Sid":"Logs","Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],
   "Resource":["arn:aws:logs:${REGION}:${ACCT}:log-group:/aws/lambda/${FN}","arn:aws:logs:${REGION}:${ACCT}:log-group:/aws/lambda/${FN}:*"]},
- {"Sid":"Routes","Effect":"Allow","Action":"geo-routes:CalculateRoutes","Resource":"arn:aws:geo-routes:${REGION}::provider/default"}
+ {"Sid":"GoogleRoutesKey","Effect":"Allow","Action":"secretsmanager:GetSecretValue",
+  "Resource":"arn:aws:secretsmanager:${REGION}:${ACCT}:secret:${SECRET}-??????"}
 ]}
 JSON
 )"
@@ -40,7 +51,7 @@ if ! aws lambda get-function --function-name $FN --region $REGION >/dev/null 2>&
   for i in 1 2 3 4 5; do
     aws lambda create-function --function-name $FN --region $REGION --runtime nodejs22.x --handler index.handler \
       --role "arn:aws:iam::${ACCT}:role/${ROLE}" --zip-file "fileb://$TMP/f.zip" --timeout 10 --memory-size 256 \
-      --description "In-app maps driving route (Amazon Location CalculateRoutes). DEV only." \
+      --description "In-app maps driving route (Google Routes API). DEV only." \
       --tags app=carsido-maps --query FunctionArn --output text && break
     sleep 8
   done

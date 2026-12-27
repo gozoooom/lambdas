@@ -1779,3 +1779,46 @@ test("privacy: quoteRequests[] carry ZIP + city + rounded area, never the addres
   assert.deepEqual(out[0].location, { lat: 37.77, lng: -122.4, approximate: true });
   assert.doesNotMatch(JSON.stringify(out), /Quiet Ln|side gate|cust-secret|Ann|1FTFW|37\.7653/);
 });
+
+// ── profile photo required to take jobs (owner, Dec 27 2026) ──
+import { profilePhotoRequired, profilePhotoMissing } from "./onboarding.mjs";
+import { makeExtras } from "./serviceExtras.mjs";
+
+test("profile photo rule: default ON, absent key = ON, false turns it off", () => {
+  assert.equal(DEFAULT_CONFIG.identity.profilePhotoRequiredToTakeJobs, true);
+  assert.equal(profilePhotoRequired(DEFAULT_CONFIG.identity), true);
+  const { profilePhotoRequiredToTakeJobs, ...older } = DEFAULT_CONFIG.identity;
+  assert.equal(profilePhotoRequired(older), true, "a seeded config row without the key still requires a photo");
+  assert.equal(profilePhotoRequired({ ...DEFAULT_CONFIG.identity, profilePhotoRequiredToTakeJobs: false }), false);
+});
+
+test("profile photo rule: only an APPROVED photo counts", () => {
+  const cfg = DEFAULT_CONFIG.identity;
+  assert.equal(profilePhotoMissing({}, cfg), true);
+  assert.equal(profilePhotoMissing(null, cfg), true);
+  for (const status of ["review", "rejected", "pending"]) assert.equal(profilePhotoMissing({ profilePhoto: { status } }, cfg), true, status);
+  assert.equal(profilePhotoMissing({ profilePhoto: { status: "approved" } }, cfg), false);
+  assert.equal(profilePhotoMissing({}, { ...cfg, profilePhotoRequiredToTakeJobs: false }), false, "flag off = never missing");
+});
+
+test("identity config: profilePhotoRequiredToTakeJobs must be a boolean when set", () => {
+  assert.deepEqual(validateConfig("identity", DEFAULT_CONFIG.identity), []);
+  assert.deepEqual(validateConfig("identity", { ...DEFAULT_CONFIG.identity, profilePhotoRequiredToTakeJobs: false }), []);
+  assert.ok(validateConfig("identity", { ...DEFAULT_CONFIG.identity, profilePhotoRequiredToTakeJobs: "yes" }).length);
+});
+
+test("takeJobsGate: no approved photo -> profile_photo_required (after paused/location), off by config", async () => {
+  let identity = DEFAULT_CONFIG.identity;
+  const x = makeExtras({ ddb: null, T: { env: "test" }, cmd: {}, env: "test", loadAll: async () => ({ identity: { value: identity } }),
+    getProfile: async () => null, pushMechanic: async () => null, email: async () => null });
+  const base = { mechanicUserId: "m1", standing: "active", locationSharing: { enabled: true } };
+  assert.equal(await x.takeJobsGateNow({ ...base, locationSharing: { enabled: false } }), "location_sharing_required", "location still checked first");
+  assert.equal(x.takeJobsGate(base), null, "no config passed = old behaviour");
+  assert.equal(x.takeJobsGate(base, identity), "profile_photo_required");
+  assert.equal(await x.takeJobsGateNow(base), "profile_photo_required");
+  assert.equal(await x.takeJobsGateNow({ ...base, profilePhoto: { status: "review" } }), "profile_photo_required");
+  assert.equal(await x.takeJobsGateNow({ ...base, profilePhoto: { status: "approved" } }), null);
+  assert.equal(await x.takeJobsGateNow({ ...base, standing: "paused" }), "mechanic_paused", "paused still wins");
+  identity = { ...DEFAULT_CONFIG.identity, profilePhotoRequiredToTakeJobs: false };
+  assert.equal(await x.takeJobsGateNow(base), null, "flag off");
+});

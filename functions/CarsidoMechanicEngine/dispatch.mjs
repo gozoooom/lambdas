@@ -33,8 +33,8 @@
  *   onServiceJobCompleted(job, now)    completion side effects; re-run on a repeated
  *                                      completion, so they must be idempotent
  *   (Round 3, backend B)
- *   bookGate(profile, row)      -> null | reason: a mechanic who may not take jobs (paused for offenses,
- *                                  location sharing off) is skipped like one who is not on time
+ *   bookGate(profile, row)      -> null | reason (may be async): a mechanic who may not take jobs (paused for
+ *                                  offenses, location sharing off, no approved profile photo) is skipped like one who is not on time
  *   customerPush(customerUserId, kind, payload)   web push for customer notify() targets (sent in flush)
  *   onMechanicCancel(job, hoursBefore, reason, now)   the offender ledger (replaces profile.strikes)
  * A service row (kind "service") keeps the exact address OUT of `request` (which offers
@@ -113,7 +113,7 @@ export function makeDispatch({ ddb, T, loadAll, matchFor, getProfile, push, rati
   async function bookFor(row, mechanicUserId, now, expect, opts = {}) {
     const profile = await getProfile(mechanicUserId); // read bookingSeq BEFORE the calendar
     if (!profile) return { ok: false, reason: "no_profile" };
-    const gate = hooks.bookGate ? hooks.bookGate(profile, row) : null;
+    const gate = hooks.bookGate ? await hooks.bookGate(profile, row) : null;
     if (gate) return { ok: false, reason: gate };
     const seen = profile.bookingSeq ?? 0;
     const check = await matchFor(row.request, now, profile);

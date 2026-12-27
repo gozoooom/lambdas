@@ -23,7 +23,7 @@ import { randomUUID } from "node:crypto";
 import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
-import { eligibility, computeLevel, badges, activationStep, licenseRequirementMet, stateRule, nameMatches } from "./onboarding.mjs";
+import { eligibility, computeLevel, badges, activationStep, licenseRequirementMet, stateRule, nameMatches, profilePhotoMissing, profilePhotoRequired } from "./onboarding.mjs";
 
 const ACCT = "754623618539";
 const s3 = new S3Client({ region: process.env.AWS_REGION || "us-west-2" });
@@ -250,6 +250,9 @@ export function makeOnboarding({ ddb, T, loadAll, getProfile, cmd }) {
       profilePhoto: p.profilePhoto ? { status: p.profilePhoto.status, source: p.profilePhoto.source, similarity: p.profilePhoto.similarity ?? null,
         url: p.profilePhoto.status !== "rejected" ? await photoUrl(p.profilePhoto.key) : null } : null,
       photoOffer: p.photoOffer?.key ? { url: await photoUrl(p.photoOffer.key) } : null,
+      // Dec 27 2026: an APPROVED photo is needed to take jobs (config identity.profilePhotoRequiredToTakeJobs).
+      profilePhotoRequired: profilePhotoRequired(cfg.identity.value),
+      takeJobsMissing: profilePhotoMissing(p, cfg.identity.value) ? ["profilePhoto"] : [],
       credentialTypes: cfg.credentials.value.types,
       config: { stateRules: cfg.stateRules.version, credentials: cfg.credentials.version, levels: cfg.levels.version, activation: cfg.activation.version },
     };

@@ -16,6 +16,7 @@ import { makeLiveLocation, sharingOn } from "./liveLocation.mjs";
 import { makeWebPush } from "./webPush.mjs";
 import { makeFindings } from "./findings.mjs";
 import { makePolicy } from "./policy.mjs";
+import { profilePhotoMissing } from "./onboarding.mjs";
 
 export function makeExtras(deps) {
   const webPush = makeWebPush({ ddb: deps.ddb, T: deps.T, cmd: deps.cmd, env: deps.env, getSecret: deps.getSecret });
@@ -52,14 +53,22 @@ export function makeExtras(deps) {
    * Can this mechanic take a job right now? null = yes, else the error code. Used by every accept path
    * (accept-offer, send-quote, and bookFor for instant-book + quote acceptance).
    */
-  function takeJobsGate(profile) {
+  function takeJobsGate(profile, identityCfg = null) {
     if (!profile) return "no_profile";
     if (profile.standing === "paused") return "mechanic_paused";
     if (!sharingOn(profile)) return "location_sharing_required";
+    // Dec 27 2026: customers see who is coming. identityCfg null = caller did not load config (no photo check).
+    if (identityCfg && profilePhotoMissing(profile, identityCfg)) return "profile_photo_required";
     return null;
   }
 
-  return { webPush, notifyCustomer, offenders, reminders, live, findings, policy, takeJobsGate };
+  /** takeJobsGate with the identity config loaded (the profile-photo rule). */
+  async function takeJobsGateNow(profile) {
+    const { identity } = await deps.loadAll(["identity"]);
+    return takeJobsGate(profile, identity.value);
+  }
+
+  return { webPush, notifyCustomer, offenders, reminders, live, findings, policy, takeJobsGate, takeJobsGateNow };
 }
 
 /** Expo push text for the mechanic-side kinds this round adds. Service words only, never the address. */

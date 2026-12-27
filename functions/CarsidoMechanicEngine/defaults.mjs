@@ -240,6 +240,11 @@ export const DEFAULT_CONFIG = {
   identity: {
     requiredForClasses: ["tow", "detailing", "roadside_basic", "roadside_tire", "roadside_battery", "repair", "ac"],
     kycFlowType: "buyer",
+    // Dec 27 2026 (owner): "We will need a profile photo going forward, so the customers know
+    // what the mechanic looks like." true = an APPROVED profile photo is needed to switch on
+    // taking jobs, accept an offer or send a quote (409 profile_photo_required). A config row
+    // without this key counts as true; set false per environment to turn the gate off.
+    profilePhotoRequiredToTakeJobs: true,
     photo: { passSimilarity: 90, reviewSimilarity: 80, maxMb: 8, blockSunglasses: true, fileTypes: ["image/jpeg", "image/png", "image/heic"] },
   },
 

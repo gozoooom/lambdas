@@ -76,6 +76,8 @@
  *                      payouts = Stripe payouts on THEIR connected account (limit 20). Not connected -> zeros.
  *                      | acknowledge-fees {version} -> {profile} stores feesAcknowledgedAt + feesVersion (profileView has both)
  *   /MechanicJobs      accept-offer / send-quote -> 409 payments_not_set_up unless Connect chargesEnabled
+ *                      accept-offer / send-quote / set-taking-jobs on -> 409 profile_photo_required without an APPROVED
+ *                      profile photo (config identity.profilePhotoRequiredToTakeJobs, default true; Dec 27 2026)
  *   POST /StripeConnectWebhook  PUBLIC, Stripe-signature verified (connected-account events)
  *   GET  /MechanicConnectReturn?r=return|refresh  PUBLIC. 302 -> carsidomechanic-<env>://stripe-connect/<r>
  *   Direct: payments-refund {requestId, amount?, note, by} | payments-get | payments-late-fee-quote
@@ -151,6 +153,7 @@ import { deriveStats, ratingView } from "./ratings.mjs";
 import { validateBookingRequest } from "./jobs.mjs";
 import { makeOnboarding } from "./onboardingStore.mjs";
 import { makeIdentity } from "./identity.mjs";
+import { profilePhotoMissing } from "./onboarding.mjs";
 import { checkZip, launched, lookupZip, regionFor, stampCoverage, summarize, waitlistCounts, waitlistInput, countiesFor, ZIP } from "./coverage.mjs";
 import { county as countyRow, countiesInState, defaultRate, servicePrice, compareToLocal, countyData } from "./pricing.mjs";
 import { TransactWriteCommand, BatchGetCommand } from "@aws-sdk/lib-dynamodb";
@@ -663,6 +666,9 @@ async function settings(event, context, T, now) {
       if (!p0?.timeZone) missing.push("timeZone");
       if (!p0?.weeklyHours || !Object.keys(p0.weeklyHours).length) missing.push("weeklyHours");
       if (!Object.keys(p0?.capabilities || {}).length) missing.push("capabilities");
+      if (profilePhotoMissing(p0, (await loadConfig(ddb, T.config, "identity")).value)) missing.push("profilePhoto");
+      // Only the photo left -> its own code, so the app can open the photo step directly.
+      if (missing.length === 1 && missing[0] === "profilePhoto") return reply(409, photoGateBody());
       if (missing.length) return reply(409, { error: "finish_setup_first", missing });
     }
     // Off = no new requests or pushes, and location stops. Booked jobs stay.
@@ -853,6 +859,8 @@ async function runMatch(T, request, now, onlyProfile = null) {
   const pay = paymentsFor(T);
   const needPay = await pay.connectRequired().catch(() => false);
   if (needPay && onlyProfile && !pay.chargesEnabled(onlyProfile)) return { matches: [], rejected: [{ mechanicUserId: onlyProfile.mechanicUserId, reason: "payments_not_set_up" }] };
+  // Dec 27 2026: no approved profile photo (identity.profilePhotoRequiredToTakeJobs) = no offers or quote invites.
+  const identityCfg = onlyProfile ? null : (await loadConfig(ddb, T.config, "identity")).value;
   let ExclusiveStartKey;
   if (!onlyProfile) do {
     const r = await ddb.send(new ScanCommand({
@@ -862,7 +870,7 @@ async function runMatch(T, request, now, onlyProfile = null) {
       ExclusiveStartKey,
     }));
     // Round 3: only mechanics who may take jobs (location sharing on, not paused) get offers or quote invites.
-    profiles.push(...(r.Items || []).filter((p) => !extrasFor(T).takeJobsGate(p) && (!needPay || pay.chargesEnabled(p))));
+    profiles.push(...(r.Items || []).filter((p) => !extrasFor(T).takeJobsGate(p, identityCfg) && (!needPay || pay.chargesEnabled(p))));
     ExclusiveStartKey = r.LastEvaluatedKey;
   } while (ExclusiveStartKey);
 
@@ -920,6 +928,10 @@ function identityFor(T) {
   return makeIdentity({ ddb, T, loadAll: (keys) => loadAll(ddb, T.config, keys), getProfile: (id) => getProfile(T, id),
     refresh: (id, now) => onboardingFor(T).refresh(id, now), cmd: { GetCommand, QueryCommand, UpdateCommand } });
 }
+/** 409 body when an approved profile photo is needed (identity.profilePhotoRequiredToTakeJobs, Dec 27 2026). */
+const photoGateBody = () => ({ error: "profile_photo_required", missing: ["profilePhoto"],
+  message: "Add a profile photo so customers know who's coming." });
+
 const obView = (T, id, now) => onboardingFor(T).view(id, now, (k) => identityFor(T).photoUrl(k));
 
 function ratingsFor(T) {
@@ -1183,8 +1195,8 @@ async function mechanicJobs(event, context, T, now) {
   // Round 3: paused for offenses / location sharing off -> cannot take jobs.
   if (action === "accept-offer" || action === "send-quote") {
     const me = await getProfile(T, caller.userId);
-    const gate = extrasFor(T).takeJobsGate(me);
-    if (gate) return reply(gate === "mechanic_paused" ? 403 : 409, { error: gate });
+    const gate = await extrasFor(T).takeJobsGateNow(me);
+    if (gate) return reply(gate === "mechanic_paused" ? 403 : 409, gate === "profile_photo_required" ? photoGateBody() : { error: gate });
     const payGate = await paymentsFor(T).mechanicGate(me); // payments_not_set_up (Connect charges not enabled)
     if (payGate) { const { http, ...e } = payGate; return reply(http, e); }
   }

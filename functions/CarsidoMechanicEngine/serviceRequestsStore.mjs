@@ -384,7 +384,7 @@ export function makeServiceRequests({ ddb, T, cmd, loadAll, getProfile, dispatch
       await completeService(job, now);
     },
     // Round 3 (backend B)
-    bookGate: (profile) => (extras() ? extras().takeJobsGate(profile) : null),
+    bookGate: async (profile) => (extras() ? extras().takeJobsGateNow(profile) : null),
     async customerPush(customerUserId, kind, payload) {
       const map = { job_booked: "booked", mechanic_on_the_way: "on_the_way", mechanic_arrived: "arrived", job_completed_rate: "completed",
         no_match: "no_mechanic", mechanic_cancelled_rebooking: "rebooking" };

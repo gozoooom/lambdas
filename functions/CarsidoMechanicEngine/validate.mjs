@@ -117,6 +117,7 @@ export function validateConfig(key, v) {
     need(ph.passSimilarity >= 80 && ph.passSimilarity <= 99, "photo.passSimilarity 80-99");
     need(ph.reviewSimilarity >= 50 && ph.reviewSimilarity < ph.passSimilarity, "photo.reviewSimilarity 50 to < passSimilarity");
     need(pos(ph.maxMb) && ph.maxMb <= 15, "photo.maxMb 1-15");
+    need(v.profilePhotoRequiredToTakeJobs === undefined || typeof v.profilePhotoRequiredToTakeJobs === "boolean", "profilePhotoRequiredToTakeJobs: true or false");
   } else if (key === "levels") {
     need(Array.isArray(v.order) && v.order.length >= 2, "order: at least 2 levels");
     for (const id of v.order || []) need(v.defs?.[id]?.label, `defs.${id}.label required`);

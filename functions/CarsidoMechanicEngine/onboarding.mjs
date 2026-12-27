@@ -209,6 +209,13 @@ export function nameMatches(idName, holderName) {
   return h.some((t) => t === f || (t.length === 1 && t === f[0]) || (f.length > 3 && t.startsWith(f.slice(0, 3)) && t.length > 3));
 }
 
+/** Is an approved profile photo needed to take jobs? Absent key = yes (default ON, Dec 27 2026). */
+export const profilePhotoRequired = (identityCfg) => identityCfg?.profilePhotoRequiredToTakeJobs !== false;
+
+/** True when the photo rule is on and this profile has no APPROVED photo (review/rejected do not count). */
+export const profilePhotoMissing = (profile, identityCfg) =>
+  profilePhotoRequired(identityCfg) && profile?.profilePhoto?.status !== "approved";
+
 /** Profile photo vs the face from the verified ID check. */
 export function photoDecision({ faces, similarity, moderationLabels = [], sunglasses = false }, cfg) {
   if (moderationLabels.length) return { status: "rejected", reason: "not_allowed_content" };
